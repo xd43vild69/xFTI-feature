@@ -144,6 +144,11 @@ def _rebuild_unquantized_layer(filepath: str, info: dict[str, Any],
     return layer
 
 
+# Where a pre-built NF4 distribution keeps the tensors that are neither quantized nor
+# listed in index.json: norms, scale_shift_table and similar.
+OTHERS_FILE = "others.safetensors"
+
+
 def _populate_remaining_from_shards(
     transformer: torch.nn.Module,
     cache_dir: str,
@@ -160,24 +165,35 @@ def _populate_remaining_from_shards(
     shard_index_path = os.path.join(
         cache_dir, "transformer", "diffusion_pytorch_model.safetensors.index.json"
     )
-    if not os.path.exists(shard_index_path):
-        return 0
-
-    with open(shard_index_path, "r", encoding="utf-8") as f:
-        shard_index = json.load(f)
-
-    weight_map: dict[str, str] = shard_index.get("weight_map", {})
+    others_path = os.path.join(cache_dir, OTHERS_FILE)
     by_shard: dict[str, list[str]] = {}
-    for tensor_name, shard_file in weight_map.items():
-        # Skip any parameter belonging to a module already populated from index.json
-        module_prefix = tensor_name.rsplit(".", 1)[0]
-        if module_prefix in already_loaded_prefixes:
-            continue
-        by_shard.setdefault(shard_file, []).append(tensor_name)
+    transformer_dir = os.path.join(cache_dir, "transformer")
+
+    if os.path.exists(shard_index_path):
+        with open(shard_index_path, "r", encoding="utf-8") as f:
+            shard_index = json.load(f)
+        weight_map: dict[str, str] = shard_index.get("weight_map", {})
+        for tensor_name, shard_file in weight_map.items():
+            # Skip any parameter belonging to a module already populated from index.json
+            module_prefix = tensor_name.rsplit(".", 1)[0]
+            if module_prefix in already_loaded_prefixes:
+                continue
+            by_shard.setdefault(shard_file, []).append(tensor_name)
+    elif os.path.exists(others_path):
+        # A ready-made NF4 distribution ships these tensors in one file instead of
+        # keeping the original shards beside it. Without this branch the lookup above
+        # found nothing, returned 0 without a word, and the norms stayed on `meta` until
+        # the first forward pass failed deep inside torch with an unrelated-looking error.
+        transformer_dir = cache_dir
+        with safe_open(others_path, framework="pt", device="cpu") as f:
+            names = [n for n in f.keys()
+                     if n.rsplit(".", 1)[0] not in already_loaded_prefixes]
+        by_shard[OTHERS_FILE] = names
+    else:
+        return 0
 
     target_dev = str(device)
     loaded_count = 0
-    transformer_dir = os.path.join(cache_dir, "transformer")
     for shard_file, tensor_names in by_shard.items():
         shard_path = os.path.join(transformer_dir, shard_file)
         if not os.path.exists(shard_path):
@@ -287,6 +303,15 @@ def load_nf4_cache(transformer: torch.nn.Module, cache_dir: str,
         _populate_remaining_from_shards(
             transformer, cache_dir, loaded_prefixes, device=device
         )
+        stranded = [n for n, t in
+                    [*transformer.named_parameters(), *transformer.named_buffers()]
+                    if t.is_meta]
+        if stranded:
+            raise RuntimeError(
+                f"{len(stranded)} tensors were never loaded and are still on the meta "
+                f"device (first: {stranded[0]}). {cache_dir} has neither "
+                f"transformer/*.safetensors.index.json nor {OTHERS_FILE} covering them."
+            )
 
     log(f"Reconstructed NF4 layers / Capas NF4 reconstruidas: {replaced}")
 
