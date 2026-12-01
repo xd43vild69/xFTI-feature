@@ -33,6 +33,11 @@ CHECKPOINT_COLUMNS = ["step", "epoch", "reason", "timestamp",
 # or a non-finite gradient; `final` closes the tail after the loop ends.
 CHECKPOINT_REASONS = ("periodic", "interrupt", "final")
 
+# One row per image per micro-step: which image, at what noise level, at what loss.
+# `sigma` is a column because the loss is meaningless without it — an image drawn at
+# high noise reads several times higher than the same image at low noise.
+IMAGE_LOSS_COLUMNS = ["step", "epoch", "name", "sigma", "loss"]
+
 BAR_WIDTH = 20
 BAR_FULL = "█"
 BAR_EMPTY = "░"
@@ -171,6 +176,58 @@ class CsvLogs:
         self._train = self._val = None
 
     def __enter__(self) -> "CsvLogs":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+class ImageLossLog:
+    """`image_loss.csv`: the loss of each image, every time it was trained on.
+
+    A separate file for the same reason `checkpoint_log.csv` is: `train_log.csv` has one
+    row per optimizer update and is what the golden smoke run diffs, and this has one
+    row per image per micro-step. It is what lets the hub say *which* images the model
+    is not learning, which the aggregate loss cannot.
+
+    Appended across restarts, header only for a new file, flushed per batch — the same
+    contract as CsvLogs, for the same reason.
+    """
+
+    def __init__(self, output_dir: str, enabled: bool = True) -> None:
+        self.enabled = enabled
+        self._file: IO[str] | None = None
+        self._writer: Any = None
+        if not enabled:
+            return
+        path = os.path.join(output_dir, "image_loss.csv")
+        is_new = not os.path.exists(path)
+        self._file = open(path, "a", newline="", encoding="utf-8")
+        self._writer = csv.writer(self._file)
+        if is_new:
+            self._writer.writerow(IMAGE_LOSS_COLUMNS)
+            self._file.flush()
+
+    def log_images(self, *, step: int, epoch: int, names: Sequence[str],
+                   sigmas: Sequence[float], losses: Sequence[float]) -> None:
+        """Append one row per image of a batch. Non-finite losses are dropped: the
+        trainer's own guards handle those steps, and a NaN here would poison every
+        median the reader takes."""
+        if self._writer is None or self._file is None:
+            return
+        for name, sigma, loss in zip(names, sigmas, losses):
+            if loss != loss or loss in (float("inf"), float("-inf")):
+                continue
+            self._writer.writerow([step, epoch, name, f"{sigma:.4f}", f"{loss:.6f}"])
+        self._file.flush()
+
+    def close(self) -> None:
+        if self._file is not None:
+            self._file.close()
+        self._file = None
+        self._writer = None
+
+    def __enter__(self) -> "ImageLossLog":
         return self
 
     def __exit__(self, *exc: object) -> None:

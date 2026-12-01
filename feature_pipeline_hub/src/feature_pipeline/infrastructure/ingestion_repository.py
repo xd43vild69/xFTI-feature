@@ -185,6 +185,48 @@ def update_sample_caption(conn: sqlite3.Connection, sample_id: str, caption: str
         )
 
 
+def get_sample_caption(conn: sqlite3.Connection, sample_id: str) -> str | None:
+    """The caption as stored now, which can be newer than the copy a UI session holds."""
+    row = conn.execute(
+        "SELECT caption FROM samples WHERE sample_id = ?", (sample_id,)
+    ).fetchone()
+    return None if row is None else str(row[0])
+
+
+@dataclass(frozen=True)
+class CaptionChange:
+    """One overwrite of a sample's caption."""
+
+    before: str
+    after: str
+    source: str  # "recaption" | "revise" | "restore"
+    created_at: str
+
+
+def record_caption_change(
+    conn: sqlite3.Connection, sample_id: str, before: str, after: str, source: str
+) -> None:
+    """Remember that `before` was replaced by `after`. A no-op change is not recorded."""
+    if before == after:
+        return
+    with conn:
+        conn.execute(
+            "INSERT INTO caption_history (sample_id, caption_before, caption_after, source, "
+            "created_at) VALUES (?, ?, ?, ?, ?)",
+            (sample_id, before, after, source, datetime.now(timezone.utc).isoformat()),
+        )
+
+
+def list_caption_history(conn: sqlite3.Connection, sample_id: str) -> list[CaptionChange]:
+    """This sample's caption changes, newest first."""
+    rows = conn.execute(
+        "SELECT caption_before, caption_after, source, created_at FROM caption_history "
+        "WHERE sample_id = ? ORDER BY change_id DESC",
+        (sample_id,),
+    ).fetchall()
+    return [CaptionChange(r[0], r[1], r[2], r[3]) for r in rows]
+
+
 def update_sample_image(conn: sqlite3.Connection, sample: DatasetSample) -> None:
     """Persist a sample whose file was rewritten: path, provenance, metrics, verdict.
 
@@ -277,6 +319,11 @@ def inventory_fingerprint(conn: sqlite3.Connection) -> tuple:
 def delete_ingestion_run(conn: sqlite3.Connection, run_id: str) -> None:
     """Delete a run and its samples. Files on disk are handled by the caller."""
     with conn:
+        conn.execute(
+            "DELETE FROM caption_history WHERE sample_id IN "
+            "(SELECT sample_id FROM samples WHERE run_id = ?)",
+            (run_id,),
+        )
         conn.execute("DELETE FROM samples WHERE run_id = ?", (run_id,))
         conn.execute("DELETE FROM ingestion_runs WHERE run_id = ?", (run_id,))
 

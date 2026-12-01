@@ -57,6 +57,21 @@ CREATE TABLE IF NOT EXISTS samples (
 
 CREATE INDEX IF NOT EXISTS idx_samples_run_id ON samples(run_id);
 
+-- Every time a caption was overwritten by something other than the person typing it
+-- (AI recaption, a revision, a restore): what it said before and what it says now.
+-- Kept apart from `samples` because a sample has one caption but a history of them,
+-- and because the point is to be able to undo a recaption that made things worse.
+CREATE TABLE IF NOT EXISTS caption_history (
+    change_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sample_id TEXT NOT NULL,
+    caption_before TEXT NOT NULL,
+    caption_after TEXT NOT NULL,
+    source TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_caption_history_sample ON caption_history(sample_id);
+
 CREATE TABLE IF NOT EXISTS dataset_versions (
     version_id TEXT PRIMARY KEY,
     concept_id TEXT NOT NULL REFERENCES concepts(concept_id),

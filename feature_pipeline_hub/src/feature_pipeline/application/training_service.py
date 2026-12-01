@@ -8,6 +8,7 @@ train_settings.json in LoRAlab (see `_cfg()` in train_worker.py).
 """
 
 import csv
+import json
 import os
 import re
 import shutil
@@ -23,7 +24,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from feature_pipeline.application import export_service
-from feature_pipeline.domain import checkpoint_log, cost, train_log
+from feature_pipeline.domain import checkpoint_log, cost, image_loss, train_log
 from feature_pipeline.domain.naming import slugify
 from feature_pipeline.domain.worker_contracts import (
     LTX23PrecacheSettings,
@@ -226,6 +227,25 @@ def dataset_dir_for(dataset_name: str) -> Path:
 def cache_dir_for(dataset_name: str, target_model: ModelArch = "krea2") -> Path:
     prefix = "cached_data_ltx23" if target_model == "ltx23" else "cache"
     return training_runtime_dir() / prefix / dataset_name
+
+
+def cached_target_area(dataset_name: str, target_model: ModelArch = "krea2") -> int | None:
+    """The resolution this dataset's cache was built at, or None if it cannot be told.
+
+    Read from the cache manifest the pre-cache worker writes. A cache built before the
+    manifest recorded `target_area` has no such key, and reads as unknown rather than as
+    a guess — the caller only warns on a *known* mismatch.
+    """
+    try:
+        manifest = json.loads(
+            (cache_dir_for(dataset_name, target_model) / "cache_manifest.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        area = manifest["config"]["target_area"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return area if isinstance(area, int) and area > 0 else None
 
 
 def model_dir_for(target_model: ModelArch = "krea2") -> Path:
@@ -1276,6 +1296,35 @@ def checkpoint_log_csv_path(training_run: repo.TrainingRun) -> Path:
     if output_dir:
         return Path(output_dir) / "checkpoint_log.csv"
     return Path(training_run.log_path).parent / "checkpoints" / "checkpoint_log.csv"
+
+
+def image_loss_csv_path(training_run: repo.TrainingRun) -> Path:
+    """Where krea2.metrics.ImageLossLog writes image_loss.csv — sibling of train_log.csv,
+    resolved from output_dir for the same reason a resume's rows land in its parent's."""
+    output_dir = training_run.config.get("output_dir")
+    if output_dir:
+        return Path(output_dir) / "image_loss.csv"
+    return Path(training_run.log_path).parent / "checkpoints" / "image_loss.csv"
+
+
+def read_image_loss_summary(
+    training_run: repo.TrainingRun,
+) -> image_loss.ImageLossSummary | None:
+    """Rank this run's images by how badly they are being fit, or None if it cannot.
+
+    Same contract as read_checkpoint_log_summary: streamed, never raises, absent for any
+    run that predates the log. Not persisted to the database — unlike the checkpoint log
+    there is no snapshot to fall back on, because the CSV is the record and it lives in
+    output_dir for as long as the run does.
+    """
+    if training_run.kind != "train":
+        return None
+    try:
+        with image_loss_csv_path(training_run).open(newline="", encoding="utf-8") as handle:
+            records = image_loss.parse_rows(csv.reader(handle))
+    except (OSError, UnicodeDecodeError, csv.Error):
+        return None
+    return image_loss.summarize(records)
 
 
 def validation_log_csv_path(training_run: repo.TrainingRun) -> Path:

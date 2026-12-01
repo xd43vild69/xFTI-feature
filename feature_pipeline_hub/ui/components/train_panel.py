@@ -93,6 +93,23 @@ def _fork_form_state(run_id: str) -> dict:
     return st.session_state[key]
 
 
+def set_branch_tiers(run_id: str, tiers: dict[str, str]) -> int:
+    """Put these samples in a tier on the branch form, ahead of the next fork.
+
+    Used by the Metrics page to carry images the trainer could not fit over to the
+    branch form as `bad`, which trains them at the lower weight. Writes into the form's
+    own state and drops the per-card widget keys, because a keyed widget that has
+    already been drawn would otherwise keep showing the tier it had.
+    """
+    rows = _fork_form_state(run_id)["rows"]
+    for sample_id, tier in tiers.items():
+        row = rows.setdefault(sample_id, {"include": True, "tier": "good"})
+        row["tier"] = tier
+        for key in [k for k in st.session_state if str(k).startswith(f"fork_tier_{sample_id}_v")]:
+            del st.session_state[key]
+    return len(tiers)
+
+
 def _field_key(run_id: str, name: str, target_model: str = "krea2") -> str:
     version = st.session_state.get(f"train_launch_field_version_{run_id}_{target_model}", 0)
     return f"train_field_{name}_{target_model}_v{version}"
@@ -213,7 +230,65 @@ _KREA2_PRESETS: dict[str, dict[str, object]] = {
         "activation_offload": False,
         "compile_transformer": True,
     },
+    "3. Rápido (512×512)": {
+        # Same hyperparameters as the 768 preset on purpose: the point of this one is to
+        # compare resolution and nothing else. Measured on the 4070 Ti at 512^2 with no
+        # offload at all (8.6 GB peak at rank 8), so it stays off here.
+        "target_area": 512 * 512,
+        "total_steps": 1250,
+        "lr": 1.5e-4,
+        "lora_rank": 48,
+        "lora_alpha": 48,
+        "batch_size": 1,
+        "grad_accum_steps": 1,
+        "save_every": 250,
+        "warmup_steps": 60,
+        "warmup_units": "micro_steps",
+        "lr_scheduler": "cosine",
+        "min_lr_ratio": 0.1,
+        "timestep_sampling": "sigmoid",
+        "timestep_weighting": "none",
+        "content_or_style": "balanced",
+        "sampler": "epoch",
+        "lora_dtype": "fp32",
+        "lora_target": "attn+ff",
+        "optimizer": "adamw8bit",
+        "optimizer_eps": 1e-8,
+        "optimizer_betas": [0.9, 0.999],
+        "loraplus_lr_ratio": 3.0,
+        "high_precision_targets": True,
+        "dop_weight": 0.0,
+        "use_ema": False,
+        "ema_device": "cpu",
+        "gradient_checkpointing": True,
+        "gradient_checkpointing_interval": 1,
+        "activation_offload": False,
+        "compile_transformer": True,
+    },
 }
+
+
+def _warn_if_recache_needed(dataset_name: str, config: dict, target_model: str) -> None:
+    """Say so when the chosen resolution is not the one the dataset's cache was built at.
+
+    The cache lives in one folder per dataset, so a different resolution rebuilds it in
+    place — minutes of VAE encoding, and the previous resolution's cache is gone. Only a
+    *known* mismatch warns: a cache from before the manifest recorded its resolution is
+    left alone rather than guessed at.
+    """
+    if target_model != "krea2":
+        return
+    cached = training_service.cached_target_area(dataset_name)
+    wanted = int(config.get("target_area", 1024 * 1024))
+    if cached is None or cached == wanted:
+        return
+    side = lambda area: f"{int(area ** 0.5)}²"  # noqa: E731
+    st.info(
+        f"This dataset's cache was built at {side(cached)}; training at {side(wanted)} "
+        "will rebuild it first (a few minutes) and replace it. To keep both, use a "
+        "different dataset name.",
+        icon=":material/cached:",
+    )
 
 
 def _apply_krea2_preset(run_id: str, target_model: str) -> None:
@@ -662,7 +737,9 @@ def _render_new_run_form(run: IngestionRun, *, busy: bool) -> None:
             args=(run.run_id, target_model),
             help=(
                 "Cambia automáticamente los hiperparámetros entre Máxima Calidad (1024×1024, "
-                "comprobado en av_bd) y Balance Calidad/Tiempo (768×768 Turbo, ~60% más rápido)."
+                "comprobado en av_bd), Balance Calidad/Tiempo (768×768 Turbo, ~60% más rápido) "
+                "y Rápido (512×512, mismos hiperparámetros que el de 768 para poder comparar "
+                "solo la resolución)."
             ),
         )
 
@@ -881,13 +958,19 @@ def _render_new_run_form(run: IngestionRun, *, busy: bool) -> None:
                     help="Media móvil exponencial de los pesos LoRA (ejecutada en GPU con kernels vectorizados).",
                 )
 
+            _warn_if_recache_needed(run.concept.concept_name, config, target_model)
             with st.container(horizontal=True):
-                _res_opts = [1024 * 1024, 768 * 768]
+                _res_opts = [1024 * 1024, 768 * 768, 512 * 512]
+                _res_labels = {
+                    1024 * 1024: "1024×1024 (Máximo detalle)",
+                    768 * 768: "768×768 (Seguro 12 GB VRAM)",
+                    512 * 512: "512×512 (Rápido, menos detalle fino)",
+                }
                 _res_val = int(config.get("target_area", 1024 * 1024))
                 st.selectbox(
                     "Training resolution", _res_opts,
                     index=_res_opts.index(_res_val) if _res_val in _res_opts else 0,
-                    format_func=lambda area: "1024×1024 (Máximo detalle)" if area == 1024 * 1024 else "768×768 (Seguro 12 GB VRAM)",
+                    format_func=lambda area: _res_labels[area],
                     key=_field_key(run.run_id, "target_area", target_model),
                     on_change=_sync_fields_to_json, args=(run.run_id, target_model),
                     help="Resolución del pre-caché VAE y del entrenamiento. 1024×1024 usa adamw8bit_paged + EMA en CPU para ajustarse a 12 GB.",

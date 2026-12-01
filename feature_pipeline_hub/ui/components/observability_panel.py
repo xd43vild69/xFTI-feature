@@ -18,7 +18,11 @@ import pandas as pd
 import streamlit as st
 
 import state
+from components import recaption_panel, train_panel
+from feature_pipeline.application import image_loss_service
 from feature_pipeline.domain import cost
+from feature_pipeline.domain.image_loss import stuck_names
+from feature_pipeline.infrastructure import recaption_runner
 
 # Diffusion loss is dominated by the noise level sampled at each step, not by how
 # good the adapter is, so it says whether a run converged on its own objective and
@@ -208,8 +212,8 @@ def _render_training_detail(lineage, active_images: int) -> None:
         )
         return
 
-    progress, timing, checkpoints, dataset, health = st.tabs(
-        ["Progress", "Time", "Checkpoints", "Dataset & config", "Health"]
+    progress, timing, checkpoints, images, dataset, health = st.tabs(
+        ["Progress", "Time", "Checkpoints", "Images", "Dataset & config", "Health"]
     )
 
     with progress:
@@ -275,6 +279,9 @@ def _render_training_detail(lineage, active_images: int) -> None:
 
     with checkpoints:
         _render_checkpoints(lineage)
+
+    with images:
+        _render_image_loss(lineage)
 
     with dataset:
         cols = st.columns(4)
@@ -347,6 +354,138 @@ def _render_training_detail(lineage, active_images: int) -> None:
             help="Heuristic: losses far above the run's median. A legitimately "
                  "high-noise step can trip it.",
         )
+
+
+SHOWN_IMAGES = 12
+
+
+def _render_image_loss_actions(run, lineage, located, stuck: list[str]) -> None:
+    """What to do about the stuck images: revise their captions, or train them lighter.
+
+    Both act on the *current* dataset, found by file name; an image that no longer
+    matches a sample (the dataset was re-imported since) is simply not offered.
+    """
+    if not stuck:
+        return
+    matched = [n for n in stuck if n in located]
+    if run is None or not matched:
+        st.caption(
+            f"{len(stuck)} stuck image(s), but none matches the active dataset's files — "
+            "select the dataset this training used to act on them."
+        )
+        return
+
+    samples = [located[n] for n in matched]
+    st.markdown(f"**{len(matched)} of {len(stuck)} stuck images found in the active dataset**")
+    left, right = st.columns(2)
+
+    with left:
+        mode = st.selectbox(
+            "Caption mode", list(recaption_panel.MODE_LABELS),
+            format_func=lambda m: recaption_panel.MODE_LABELS[m], key="image_loss_mode",
+        )
+        busy = state.is_training_active()
+        if st.button(
+            f"Revise captions ({len(samples)})", icon=":material/edit_note:",
+            disabled=busy or not recaption_runner.is_available(),
+            help="Qwen3-VL keeps what is true in each caption and rewrites what the picture "
+                 "contradicts. The old caption is kept and can be restored. Re-export and "
+                 "re-cache before retraining." + (" GPU busy training." if busy else ""),
+        ):
+            recaption_panel.run_batch(run, samples, mode=mode, revise=True)
+
+    with right:
+        st.caption("Or leave the captions and train these images lighter.")
+        if st.button(
+            f"Mark {len(samples)} as 'bad' for the next branch", icon=":material/tune:",
+            help="Sets their tier on the Train page's branch form; 'bad' trains at the "
+                 "weight profile's lower value (0.5 by default). Nothing is launched.",
+        ):
+            n = train_panel.set_branch_tiers(
+                run.run_id, image_loss_service.tiers_for(located, matched, "bad")
+            )
+            st.toast(f"{n} image(s) marked 'bad' on the branch form.")
+
+
+def _render_image_loss(lineage) -> None:
+    """Which images the model is not learning, hardest first.
+
+    Each image is compared with its peers *at the same epoch and noise level*, so a
+    value of 1.0 means "as hard as the others were at that moment". A flag needs the
+    image to sit well above them across several epochs and not be catching up — a single
+    unlucky draw never produces one. It points at where to look; it does not say the
+    image is bad. A rare pose is hard for good reasons.
+    """
+    summary = state.image_loss_summary(lineage)
+    if summary is None:
+        st.caption(
+            "No per-image loss for this training. It is written by the trainer from "
+            "now on (image_loss.csv), so runs launched before that have none, and a "
+            "run needs at least two images and a few epochs to be ranked."
+        )
+        return
+
+    cols = st.columns(4)
+    cols[0].metric("Images ranked", f"{summary.image_count:,}")
+    cols[1].metric("Epochs seen", f"{summary.epoch_count:,}")
+    cols[2].metric(
+        "Stuck",
+        f"{summary.stuck_count:,}",
+        help=f"At least {summary.z_threshold:g} robust standard deviations above their "
+             "peers over the second half of the run, and improving by less than 10%.",
+    )
+    cols[3].metric("Rows logged", f"{summary.observation_count:,}")
+
+    if summary.stuck_count == 0:
+        st.success("No image is persistently harder than the rest.")
+
+    run = state.active_run()
+    located = (
+        image_loss_service.locate_samples(
+            [e.name for e in summary.entries], run.concept.samples
+        )
+        if run is not None else {}
+    )
+    stuck = stuck_names(summary)
+    _render_image_loss_actions(run, lineage, located, stuck)
+
+    only_stuck = st.toggle(
+        "Only stuck images", value=summary.stuck_count > 0, key="image_loss_only_stuck"
+    )
+    shown = [e for e in summary.entries if e.verdict == "stuck" or not only_stuck]
+    shown = [e for e in shown if e.robust_z is not None][:SHOWN_IMAGES]
+
+    for entry in shown:
+        image_path, caption = state.image_loss_context(lineage, entry.name)
+        thumb, text, trend = st.columns([1, 3, 3])
+        if image_path is not None:
+            with thumb:
+                state.render_thumbnail(str(image_path), width=160)
+        label = {"stuck": "🚩 stuck", "hard": "hard (over the cap)"}.get(entry.verdict, "ok")
+        text.markdown(f"**{entry.name}** · {label}")
+        text.caption(
+            f"{entry.robust_z:+.1f}σ above peers · recent {entry.recent_relative:.2f}× · "
+            + (f"improved {entry.improvement:.0%}" if entry.improvement is not None else "")
+        )
+        text.write(caption or "_no caption found in the training folder_")
+        sample = located.get(entry.name)
+        if sample is not None and state.caption_history(sample.sample_id):
+            if text.button("Restore previous caption", key=f"restore_{sample.sample_id}"):
+                state.restore_previous_caption(sample)
+                st.toast("Previous caption restored — re-export before retraining.")
+                st.rerun()
+        trend.line_chart(
+            pd.DataFrame(entry.relative_by_epoch, columns=["epoch", "relative loss"])
+            .set_index("epoch"),
+            height=120,
+        )
+
+    st.caption(
+        "Relative loss is the image's loss divided by the median of its peers at the "
+        "same epoch and noise level, so 1.0 is typical. Fix the caption in Step 2 "
+        "(Curate) by file name, then retrain; if the image only fits badly because it "
+        "is rare, leave it."
+    )
 
 
 def _render_checkpoints(lineage) -> None:

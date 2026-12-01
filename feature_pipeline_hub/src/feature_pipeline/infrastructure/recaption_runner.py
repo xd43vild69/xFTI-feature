@@ -11,7 +11,7 @@ events the application layer can consume.
 import json
 import subprocess
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -72,7 +72,10 @@ def is_available() -> bool:
 
 
 def run_recaption(
-    image_paths: list[str], mode: CaptionMode, environment: RecaptionEnvironment | None = None
+    image_paths: list[str],
+    mode: CaptionMode,
+    environment: RecaptionEnvironment | None = None,
+    instructions: Mapping[str, str] | None = None,
 ) -> Iterator[dict]:
     """Caption `image_paths` under `mode`, yielding the worker's events as they arrive.
 
@@ -85,6 +88,11 @@ def run_recaption(
     worker runs under the training runtime's interpreter, where `feature_pipeline`
     is not importable, so the prompt has to travel as text. That also keeps the
     schema and its wording in one place, on the side of the boundary CI covers.
+
+    `instructions` maps an image path to a prompt of its own, for revising each image's
+    existing caption. The worker then captions those images one at a time — a batch
+    shares a single prompt — so it is meant for the handful an operator flagged, not a
+    whole dataset. A path without an entry falls back to the mode's instruction.
     """
     env = environment or resolve_environment()
     run_id = str(uuid.uuid4())
@@ -93,6 +101,7 @@ def run_recaption(
             "text_encoder_dir": str(env.model_dir),
             "images": image_paths,
             "instruction": instruction_for(mode),
+            **({"instructions": dict(instructions)} if instructions else {}),
             "run_id": run_id,
         }
     )

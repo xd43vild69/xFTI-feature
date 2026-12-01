@@ -173,6 +173,36 @@ def instruction_for(mode: CaptionMode) -> str:
     return _INSTRUCTIONS[mode]
 
 
+REVISE_PREAMBLE = """An earlier caption for this photo reads:
+"{caption}"
+
+Check it against the photo. Keep every detail that is true, in the same words. Replace only the details the photo contradicts, and fill in a slot the caption left out. Ignore any part of the caption that the rules below forbid describing: it is not to be carried over.
+
+"""
+
+
+def revise_instruction_for(mode: CaptionMode, current_caption: str) -> str:
+    """The prompt for correcting an existing caption instead of writing a new one.
+
+    The reply is the same slot JSON as a fresh caption, so `parse_slots` and
+    `assemble_caption` serve both. What changes is the starting point: a caption that
+    is mostly right — a hand-written one, or last month's — keeps its true wording and
+    its names and style words, and only what the picture contradicts is rewritten.
+    That is the opposite trade from a fresh caption, which is why it is the first thing
+    to try on an image the model could not fit: a wrong detail is a smaller fix than
+    a whole new caption, and it leaves the rest of the dataset's phrasing alone.
+
+    `current_caption` should arrive without the trigger word, which belongs to the
+    dataset and not to this picture. An empty caption gives the plain instruction.
+    """
+    cleaned = " ".join(current_caption.split())
+    if not cleaned:
+        return instruction_for(mode)
+    # Quotes inside the caption would end the quoted span the model reads it in.
+    cleaned = cleaned.replace('"', "'")
+    return REVISE_PREAMBLE.format(caption=cleaned) + instruction_for(mode)
+
+
 def parse_slots(raw: str, mode: CaptionMode) -> Slots:
     """Read the model's reply into the slot schema for `mode`.
 

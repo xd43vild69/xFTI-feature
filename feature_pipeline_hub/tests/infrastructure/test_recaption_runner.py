@@ -172,3 +172,18 @@ def test_a_crashing_worker_yields_a_failed_event_with_stderr(stub_environment):
 def test_the_real_worker_script_is_shipped():
     """resolve_environment() checks this path, so a rename must not go unnoticed."""
     assert recaption_runner.WORKER.is_file()
+
+
+def test_per_image_instructions_travel_in_the_job_only_when_given(stub_environment):
+    env = stub_environment(
+        "import json, sys\njob = json.load(sys.stdin)\n"
+        "print(json.dumps({'event': 'job', 'has': 'instructions' in job, "
+        "'instructions': job.get('instructions')}), flush=True)\n"
+    )
+
+    plain = list(run_recaption(["/a.png"], mode="subject", environment=env))
+    revised = list(run_recaption(["/a.png"], mode="subject", environment=env,
+                                 instructions={"/a.png": "fix it"}))
+
+    assert plain[0]["has"] is False
+    assert revised[0]["instructions"] == {"/a.png": "fix it"}

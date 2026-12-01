@@ -18,6 +18,7 @@ from feature_pipeline.domain.models import DatasetSample, IngestionRun
 from feature_pipeline.infrastructure import recaption_runner
 
 MODE_KEY = "recaption_mode"
+REVISE_KEY = "recaption_revise"
 
 MODE_LABELS = {
     "subject": "Subject (Character)",
@@ -96,6 +97,14 @@ def _render_recaption_dialog(run: IngestionRun, samples: list[DatasetSample]) ->
         captions=list(MODE_HELP.values()),
     )
 
+    st.checkbox(
+        "Revise the current captions instead of writing new ones",
+        key=REVISE_KEY,
+        help="Each image is shown its caption and asked to change only what the picture "
+        "contradicts, keeping the rest in the same words. Slower (one image at a time) "
+        "and best for a few images; the previous caption is kept and can be restored.",
+    )
+
     if st.button(
         f"Start recaption ({len(samples)})",
         type="primary",
@@ -104,20 +113,27 @@ def _render_recaption_dialog(run: IngestionRun, samples: list[DatasetSample]) ->
         use_container_width=True,
         key=f"btn_recaption_start_{run.run_id}",
     ):
-        _run_batch(run, samples)
+        run_batch(
+            run,
+            samples,
+            mode=st.session_state.get(MODE_KEY) or "subject",
+            revise=bool(st.session_state.get(REVISE_KEY, False)),
+        )
 
 
-def _run_batch(run: IngestionRun, samples: list[DatasetSample]) -> None:
+def run_batch(
+    run: IngestionRun, samples: list[DatasetSample], *, mode: str, revise: bool = False
+) -> None:
+    """Recaption `samples` with live progress. Also used by the Metrics page's Images tab."""
     started = time.time()
     total = len(samples)
-    mode = st.session_state.get(MODE_KEY) or "subject"
 
     progress = st.progress(0.0, text="Loading Qwen3-VL…")
     done = failed = 0
 
     with st.status(f"Recaptioning {total} image(s)", expanded=True) as status:
         for event in recaption_service.recaption_samples(
-            samples, run.concept.trigger_word, mode=mode
+            samples, run.concept.trigger_word, mode=mode, revise=revise
         ):
             if event.kind == "loaded":
                 status.write(f"Model loaded on {event.device} in {event.seconds}s.")
@@ -136,7 +152,9 @@ def _run_batch(run: IngestionRun, samples: list[DatasetSample]) -> None:
             elif event.kind == "caption":
                 sample = _find(samples, event.sample_id)
                 if sample is not None:
-                    state.apply_recaption(sample, event.caption)
+                    state.apply_recaption(
+                        sample, event.caption, source="revise" if revise else "recaption"
+                    )
                 done += 1
                 progress.progress(done / total, text=f"{done}/{total} captioned")
 

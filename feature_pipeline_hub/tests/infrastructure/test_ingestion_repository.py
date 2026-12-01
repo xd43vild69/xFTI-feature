@@ -14,9 +14,11 @@ from feature_pipeline.infrastructure.ingestion_repository import (
     delete_ingestion_run,
     get_step_telemetry,
     inventory_fingerprint,
+    list_caption_history,
     list_ingestion_runs,
     load_ingestion_run,
     mark_duplicates,
+    record_caption_change,
     save_ingestion_run,
     set_samples_excluded,
     update_sample_caption,
@@ -327,3 +329,28 @@ def test_step_telemetry_reads_back_what_was_recorded(conn):
     # Never recorded: the quality step does not call record_step at all.
     assert telemetry.quality_duration_seconds is None
     assert telemetry.cost_estimate is None
+
+
+def test_caption_history_is_newest_first_and_skips_no_ops(conn):
+    save_ingestion_run(conn, _make_run("r1"))
+
+    record_caption_change(conn, "r1-s0", "a", "b", "recaption")
+    record_caption_change(conn, "r1-s0", "b", "b", "recaption")
+    record_caption_change(conn, "r1-s0", "b", "c", "revise")
+
+    history = list_caption_history(conn, "r1-s0")
+
+    assert [(h.before, h.after, h.source) for h in history] == [
+        ("b", "c", "revise"),
+        ("a", "b", "recaption"),
+    ]
+    assert list_caption_history(conn, "other") == []
+
+
+def test_deleting_a_run_deletes_its_caption_history(conn):
+    save_ingestion_run(conn, _make_run("r1"))
+    record_caption_change(conn, "r1-s0", "a", "b", "recaption")
+
+    delete_ingestion_run(conn, "r1")
+
+    assert list_caption_history(conn, "r1-s0") == []

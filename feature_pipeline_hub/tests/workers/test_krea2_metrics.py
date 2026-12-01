@@ -355,3 +355,37 @@ def test_recording_after_close_is_a_noop(tmp_path: Path) -> None:
     log.close()
     log.record(step=100, epoch=1, reason="periodic", num_images=40)
     assert checkpoint_rows(tmp_path) == []
+
+
+# ── image_loss.csv ──────────────────────────────────────────────────────────
+
+def test_image_loss_columns_match_the_hub_reader() -> None:
+    from feature_pipeline.domain.image_loss import IMAGE_LOSS_COLUMNS as HUB_COLUMNS
+    from krea2.metrics import IMAGE_LOSS_COLUMNS
+
+    assert list(HUB_COLUMNS) == IMAGE_LOSS_COLUMNS
+
+
+def test_image_loss_log_appends_across_restarts_and_drops_nonfinite(tmp_path: Path) -> None:
+    from krea2.metrics import IMAGE_LOSS_COLUMNS, ImageLossLog
+
+    with ImageLossLog(str(tmp_path)) as log:
+        log.log_images(step=1, epoch=1, names=["a", "b"], sigmas=[0.3, 0.6],
+                       losses=[0.5, float("nan")])
+    with ImageLossLog(str(tmp_path)) as log:
+        log.log_images(step=2, epoch=1, names=["a"], sigmas=[0.4], losses=[0.25])
+
+    with open(tmp_path / "image_loss.csv", newline="") as handle:
+        rows = list(csv.reader(handle))
+    assert rows[0] == IMAGE_LOSS_COLUMNS
+    assert [r[2] for r in rows[1:]] == ["a", "a"]
+    assert len(rows) == 3
+
+
+def test_disabled_image_loss_log_writes_nothing(tmp_path: Path) -> None:
+    from krea2.metrics import ImageLossLog
+
+    with ImageLossLog(str(tmp_path), enabled=False) as log:
+        log.log_images(step=1, epoch=1, names=["a"], sigmas=[0.3], losses=[0.5])
+
+    assert not (tmp_path / "image_loss.csv").exists()

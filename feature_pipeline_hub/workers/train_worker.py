@@ -752,11 +752,17 @@ def train_krea2():
 
     # ── C2: logging estructurado ─────────────────────────────────────────────
     logs = _metrics.CsvLogs(OUTPUT_DIR, enabled=CSV_LOG)
+    image_logs = _metrics.ImageLossLog(OUTPUT_DIR, enabled=CSV_LOG)
 
     loss_hist = collections.deque(maxlen=max(1, LOSS_WINDOW))
     nan_count = oom_streak = skipped_outlier = 0
     accum_count = 0
     window_losses_gpu: list[torch.Tensor] = []
+    # Per-image [loss, sigma] pairs and their names, one entry per micro-step. Kept on
+    # the GPU until the window closes, for the same reason window_losses_gpu is: a
+    # .item() per micro-step would stall the stream the forward/backward queue on.
+    window_images_gpu: list[torch.Tensor] = []
+    window_image_names: list[list[str]] = []
 
     def on_oom(step, size):
         """Discard the accumulation window, free VRAM, and decide whether to give up.
@@ -768,6 +774,8 @@ def train_krea2():
         oom_streak += 1
         accum_count = 0
         window_losses_gpu.clear()
+        window_images_gpu.clear()
+        window_image_names.clear()
         optimizer.zero_grad(set_to_none=True)
         free_vram()
         try:
@@ -846,6 +854,11 @@ def train_krea2():
                         return_dict=False,
                     )[0]
 
+                if CSV_LOG:
+                    # Detached and unweighted, for the log only: the loss that is
+                    # optimized is computed below, untouched.
+                    image_loss = F.mse_loss(pred.detach().float(), target.float(),
+                                            reduction="none").mean(dim=(1, 2))
                 if TIMESTEP_WEIGHTING == "none" and curation_w is None:
                     raw_loss = F.mse_loss(pred.float(), target.float())
                     loss_value = raw_loss.detach()
@@ -895,6 +908,8 @@ def train_krea2():
                     optimizer.zero_grad(set_to_none=True)
                     accum_count = 0
                     window_losses_gpu.clear()
+                    window_images_gpu.clear()
+                    window_image_names.clear()
                     print(f"\n[!] Loss {micro_loss:.3f} > max_loss {MAX_LOSS} at step {step} "
                           f"— window discarded ({skipped_outlier} total)")
                     continue
@@ -903,6 +918,8 @@ def train_krea2():
                     optimizer.zero_grad(set_to_none=True)
                     accum_count = 0
                     window_losses_gpu.clear()
+                    window_images_gpu.clear()
+                    window_image_names.clear()
                     print(f"\n[!] Non-finite loss at step {step} — batch skipped "
                           f"({nan_count}/{NAN_ABORT_AFTER})")
                     if nan_count >= NAN_ABORT_AFTER:
@@ -921,6 +938,12 @@ def train_krea2():
                 continue
 
             window_losses_gpu.append(loss_value)
+            # An unconditional step trained on an empty prompt says nothing about the
+            # image's own caption, which is what this log is for.
+            if CSV_LOG and not is_uncond_step:
+                window_images_gpu.append(torch.stack(
+                    [image_loss, sigma.detach().float().reshape(-1)], dim=1))
+                window_image_names.append(list(names))
             accum_count += 1
             oom_streak = 0
 
@@ -931,6 +954,14 @@ def train_krea2():
                 # Single GPU->CPU transfer for all micro-steps in the accumulation window
                 window_vals = torch.stack(window_losses_gpu).tolist()
                 window_losses_gpu.clear()
+                if window_images_gpu:
+                    flat = torch.cat(window_images_gpu).tolist()
+                    flat_names = [n for batch in window_image_names for n in batch]
+                    image_logs.log_images(
+                        step=step, epoch=sampler.epoch, names=flat_names,
+                        sigmas=[r[1] for r in flat], losses=[r[0] for r in flat])
+                window_images_gpu.clear()
+                window_image_names.clear()
 
                 if NAN_GUARD and not all(math.isfinite(v) for v in window_vals):
                     nan_count += 1
@@ -1051,6 +1082,8 @@ def train_krea2():
                     running_loss += v
                     loss_hist.append(v)
             window_losses_gpu.clear()
+            window_images_gpu.clear()
+            window_image_names.clear()
         gnorm = torch.nn.utils.clip_grad_norm_(trainable, MAX_GRAD_NORM)
         if torch.isfinite(gnorm):
             final_lr = lr_at(TOTAL_STEPS)

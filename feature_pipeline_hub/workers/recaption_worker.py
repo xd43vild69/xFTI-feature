@@ -50,6 +50,9 @@ def main() -> int:
     text_encoder_dir = job["text_encoder_dir"]
     images = job["images"]
     instruction = job.get("instruction") or None
+    # A prompt per image, to revise each one's existing caption. A batch shares one
+    # prompt, so a job carrying these is captioned image by image.
+    instructions = job.get("instructions") or {}
     _run_id = str(job.get("run_id", ""))
 
     import torch
@@ -116,7 +119,7 @@ def main() -> int:
 
     captioned = failed = 0
     batch_size = int(job.get("batch_size", 4 if device == "cuda" else 1))
-    batch_size = max(1, batch_size)
+    batch_size = 1 if instructions else max(1, batch_size)
 
     for b_start in range(0, len(images), batch_size):
         chunk = images[b_start : b_start + batch_size]
@@ -139,7 +142,8 @@ def main() -> int:
             image_started = time.time()
             try:
                 caption = generate_caption(
-                    model, processor, path, instruction=instruction, deterministic=True
+                    model, processor, path,
+                    instruction=instructions.get(path, instruction), deterministic=True,
                 )
             except Exception as exc:  # one bad image must not abort the batch
                 failed += 1

@@ -12,12 +12,16 @@ from dataclasses import dataclass
 
 from pydantic import ValidationError
 
-from feature_pipeline.application.caption_service import inject_trigger_word
+from feature_pipeline.application.caption_service import (
+    inject_trigger_word,
+    strip_trigger_word,
+)
 from feature_pipeline.domain.caption_schema import (
     CaptionMode,
     CaptionSchemaError,
     assemble_caption,
     parse_slots,
+    revise_instruction_for,
 )
 from feature_pipeline.domain.models import DatasetSample
 from feature_pipeline.domain.worker_contracts import (
@@ -43,9 +47,16 @@ class RecaptionProgress:
 
 
 def recaption_samples(
-    samples: list[DatasetSample], trigger_word: str, mode: CaptionMode = "subject"
+    samples: list[DatasetSample],
+    trigger_word: str,
+    mode: CaptionMode = "subject",
+    revise: bool = False,
 ) -> Iterator[RecaptionProgress]:
     """Recaption `samples` under `mode`, yielding progress as each image comes back.
+
+    With `revise`, each image is shown its current caption (trigger word removed) and
+    asked to correct only what the picture contradicts, instead of writing a fresh one.
+    A sample with no caption is captioned fresh.
 
     Yields rather than returns because a batch is slow enough (a few seconds of
     model load plus roughly two seconds per image) that the UI needs to show
@@ -56,7 +67,17 @@ def recaption_samples(
 
     by_path = {sample.image_path: sample for sample in samples}
 
-    for raw in recaption_runner.run_recaption(list(by_path), mode):
+    kwargs: dict = {}
+    if revise:
+        revisions = {
+            path: revise_instruction_for(mode, strip_trigger_word(sample.caption, trigger_word))
+            for path, sample in by_path.items()
+            if sample.caption.strip()
+        }
+        if revisions:
+            kwargs["instructions"] = revisions
+
+    for raw in recaption_runner.run_recaption(list(by_path), mode, **kwargs):
         # The runner is a dumb transport: it forwards every JSON object the worker
         # prints. Validating here is what turns that stream into the documented
         # protocol; anything that does not match it is worker noise and is dropped.

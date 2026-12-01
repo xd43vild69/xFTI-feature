@@ -249,3 +249,18 @@ def test_an_assembled_caption_survives_trigger_word_injection_intact():
     caption = assemble_caption(parse_slots(_subject(), "subject"))
 
     assert inject_trigger_word(caption, "sks_person") == f"sks_person, {caption}"
+
+
+def test_revise_instruction_quotes_the_caption_and_keeps_the_schema():
+    from feature_pipeline.domain.caption_schema import instruction_for, revise_instruction_for
+
+    prompt = revise_instruction_for("subject", 'a man in a "red" coat')
+
+    assert "a man in a 'red' coat" in prompt
+    assert prompt.endswith(instruction_for("subject"))
+
+
+def test_revise_instruction_with_no_caption_is_the_plain_instruction():
+    from feature_pipeline.domain.caption_schema import instruction_for, revise_instruction_for
+
+    assert revise_instruction_for("location", "   ") == instruction_for("location")

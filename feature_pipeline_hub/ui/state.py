@@ -222,6 +222,37 @@ def training_lineages(run_id: str) -> list[training_metrics_service.TrainingLine
     return _cached_training_lineages(_training_fingerprint(run_id))
 
 
+def image_loss_summary(lineage: training_metrics_service.TrainingLineage):
+    """Per-image fit ranking for one training, read live from its image_loss.csv.
+
+    Not cached: unlike the lineage's train_log it is read only when the Images tab is
+    opened, and the file is one row per image per step — small next to a long run's log.
+    """
+    return training_service.read_image_loss_summary(lineage.latest)
+
+
+def image_loss_context(lineage: training_metrics_service.TrainingLineage, name: str):
+    """(image path, caption) for a cache entry of this training, or (None, '').
+
+    The trainer's cache names are the stems of the files in the training dataset
+    folder, which is what the run's config points at.
+    """
+    folder = lineage.latest.config.get("dataset_path")
+    if not folder:
+        return None, ""
+    base = Path(folder)
+    image = next(
+        (p for p in sorted(base.glob(f"{name}.*")) if p.suffix.lower() in IMAGE_EXTENSIONS),
+        None,
+    )
+    caption_path = base / f"{name}.txt"
+    try:
+        caption = caption_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        caption = ""
+    return image, caption
+
+
 def _branch_fingerprint(
     dataset_run_id: str, parent_training_run_id: str, fork_step: int
 ) -> tuple:
@@ -466,13 +497,41 @@ def set_selection(run_id: str, samples: list[DatasetSample], selected: bool) -> 
         st.session_state[selection_key(run_id, sample.sample_id)] = selected
 
 
-def apply_recaption(sample: DatasetSample, caption: str) -> None:
+def caption_history(sample_id: str) -> list[repo.CaptionChange]:
+    """What this sample's caption said before each AI rewrite, newest first."""
+    with _db() as conn:
+        return repo.list_caption_history(conn, sample_id)
+
+
+def restore_previous_caption(sample: DatasetSample) -> str | None:
+    """Put back the caption the last AI rewrite replaced. Returns it, or None if none.
+
+    Itself recorded as a change, so a restore can be undone and the history never
+    loses a state.
+    """
+    history = caption_history(sample.sample_id)
+    if not history:
+        return None
+    previous = history[0].before
+    apply_recaption(sample, previous, source="restore")
+    return previous
+
+
+def apply_recaption(sample: DatasetSample, caption: str, source: str = "recaption") -> None:
     """Store an AI caption in the database and alongside the image.
 
     Writing the .txt sidecar keeps the source folder interoperable with LoRAlab,
     which reads captions from disk; the pre-AI text is kept as .txt.bak. Bumping
     the widget version makes the grid's editor pick the new text up.
     """
+    with _db() as conn:
+        # The stored caption, not `sample.caption`: the object may be a rerun old and
+        # the history is only worth having if "before" is what was really replaced.
+        current = repo.get_sample_caption(conn, sample.sample_id)
+        repo.record_caption_change(
+            conn, sample.sample_id,
+            sample.caption if current is None else current, caption, source,
+        )
     save_caption(sample.sample_id, caption)
     write_caption_sidecar(sample.image_path, caption)
 

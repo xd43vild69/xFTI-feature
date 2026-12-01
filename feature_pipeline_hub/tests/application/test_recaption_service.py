@@ -31,8 +31,10 @@ def _subject_reply(**overrides) -> str:
 
 
 def _fake_runner(events):
-    def run_recaption(image_paths, mode, environment=None):
-        run_recaption.calls.append({"paths": list(image_paths), "mode": mode})
+    def run_recaption(image_paths, mode, environment=None, instructions=None):
+        run_recaption.calls.append(
+            {"paths": list(image_paths), "mode": mode, "instructions": instructions}
+        )
         yield from events
 
     run_recaption.calls = []
@@ -251,3 +253,28 @@ def test_an_empty_batch_never_starts_the_worker(monkeypatch):
 
     assert list(recaption_service.recaption_samples([], trigger_word="")) == []
     assert runner.calls == []
+
+
+def test_revise_sends_each_image_its_own_caption_without_the_trigger(monkeypatch):
+    samples = [
+        _sample("s1", "/data/a.png", caption="ohwx, standing in a red coat"),
+        _sample("s2", "/data/b.png", caption=""),
+    ]
+    runner = _fake_runner([])
+    monkeypatch.setattr(recaption_service.recaption_runner, "run_recaption", runner)
+
+    list(recaption_service.recaption_samples(samples, "ohwx", revise=True))
+
+    sent = runner.calls[0]["instructions"]
+    assert set(sent) == {"/data/a.png"}
+    assert "standing in a red coat" in sent["/data/a.png"]
+    assert "ohwx" not in sent["/data/a.png"]
+
+
+def test_without_revise_no_per_image_prompts_are_sent(monkeypatch):
+    runner = _fake_runner([])
+    monkeypatch.setattr(recaption_service.recaption_runner, "run_recaption", runner)
+
+    list(recaption_service.recaption_samples([_sample("s1", "/data/a.png")], ""))
+
+    assert runner.calls[0]["instructions"] is None
