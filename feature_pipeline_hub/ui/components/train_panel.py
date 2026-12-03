@@ -1773,19 +1773,22 @@ def _render_live_run(training_run_id: str) -> None:
     _render_run_body(run)
 
 
-# Referencias históricas medidas de las corridas exitosas de Krea 2 en Agosto
-# (vu_bd_v1: head 0.1362 -> tail 0.0860..0.0959, delta -0.0402..-0.0501;
-#  an_bd_v1: head 0.1251 -> tail 0.0716, delta -0.0536;
-#  dh_bd_v1: head 0.1022 -> tail 0.0669, delta -0.0353)
-_AUG_REF_TAIL_TARGET = 0.0880       # Loss media final objetivo (vu_bd_v1 / an_bd_v1)
-_AUG_REF_TAIL_BAND_LOW = 0.0670     # Límite inferior saludable antes de sobre-entrenar
-_AUG_REF_TAIL_BAND_HIGH = 0.0960    # Umbral de entrada a zona de parecido (vu_bd_v1)
-_AUG_REF_DROP_TARGET = 0.0450       # Caída media de loss (head -> tail) en corridas exitosas
-_AUG_REF_GNORM_P50 = 0.0175         # Mediana histórica de grad_norm en Krea 2
+# Referencias históricas: promedio de las 10 mejores corridas de todo el historial
+# (training_runs, kind='train', >= 800 pasos, no fallidas), ordenadas por caída relativa
+# de loss (head -> tail). Se excluye 86ee48ac (head 0.37: otra escala de loss que
+# distorsiona cualquier media absoluta). Corridas: 9e69e289, 31ca682b, a5c648a5,
+# e121b805, c6e206d0, cdd0007a, 27a454cb, 3b140518, 1b838e07, 0c13c049
+# (ago-2026 a dic-2026). Medias: head 0.1306, tail 0.0889, caída -0.0418, grad_norm p50 0.0146.
+_REF_HEAD_LOSS = 0.1306             # Loss media inicial promedio de las mejores corridas
+_REF_TAIL_TARGET = 0.0889           # Loss media final objetivo (promedio de las mejores)
+_REF_TAIL_BAND_LOW = 0.0583         # Límite inferior saludable antes de sobre-entrenar (media de las 3 colas más bajas)
+_REF_TAIL_BAND_HIGH = 0.1130        # Umbral de entrada a zona de parecido (percentil 75 de las colas)
+_REF_DROP_TARGET = 0.0418           # Caída media de loss (head -> tail) en las mejores corridas
+_REF_GNORM_P50 = 0.0146             # Media de la mediana de grad_norm en las mejores corridas
 
 
 def _render_likeness_health_card(run: training_repo.TrainingRun, df: pd.DataFrame) -> None:
-    """Render a dynamic character likeness health & maturity card with August benchmark comparison."""
+    """Render a dynamic character likeness health & maturity card with historical-best benchmark comparison."""
     if df.empty or "step" not in df.columns or "loss" not in df.columns:
         return
 
@@ -1806,23 +1809,23 @@ def _render_likeness_health_card(run: training_repo.TrainingRun, df: pd.DataFram
     raw_losses = df["loss"].astype(float)
     if len(raw_losses) < 40:
         # En los primeros pasos (<40 updates = paso <160), pocas muestras de sigma distorsionan
-        # la media corta; anclamos contra la referencia inicial de vu_bd_v1 (0.1362) y loss_avg
+        # la media corta; anclamos contra la referencia inicial histórica (_REF_HEAD_LOSS) y loss_avg
         observed_head = float(max(raw_losses.mean(), recent_loss))
-        head_loss = 0.5 * observed_head + 0.5 * 0.1362
+        head_loss = 0.5 * observed_head + 0.5 * _REF_HEAD_LOSS
         tail_loss = float(df[loss_col].iloc[-min(10, len(df)):].mean())
-        dynamic_target_tail = _AUG_REF_TAIL_TARGET  # 0.0880 (vu_bd_v1)
+        dynamic_target_tail = _REF_TAIL_TARGET  # promedio histórico de las mejores corridas
     else:
         win = min(50, max(15, len(raw_losses) // 3))
         head_loss = float(raw_losses.iloc[:win].mean())
         tail_loss = float(raw_losses.iloc[-win:].mean())
-        dynamic_target_tail = min(_AUG_REF_TAIL_BAND_HIGH, max(_AUG_REF_TAIL_BAND_LOW, head_loss - _AUG_REF_DROP_TARGET))
+        dynamic_target_tail = min(_REF_TAIL_BAND_HIGH, max(_REF_TAIL_BAND_LOW, head_loss - _REF_DROP_TARGET))
 
     loss_drop = max(0.0, head_loss - tail_loss)
     remaining_to_target = max(0.0, tail_loss - dynamic_target_tail)
-    remaining_to_band = max(0.0, tail_loss - _AUG_REF_TAIL_BAND_HIGH)
+    remaining_to_band = max(0.0, tail_loss - _REF_TAIL_BAND_HIGH)
 
-    # Porcentaje de convergencia hacia los valores de Agosto (0% = en head_loss, 100% = alcanzó meta de Agosto)
-    pct_by_drop = (loss_drop / _AUG_REF_DROP_TARGET) * 100.0 if _AUG_REF_DROP_TARGET > 0 else 0.0
+    # Porcentaje de convergencia hacia el promedio histórico (0% = en head_loss, 100% = alcanzó la meta histórica)
+    pct_by_drop = (loss_drop / _REF_DROP_TARGET) * 100.0 if _REF_DROP_TARGET > 0 else 0.0
     denom_level = max(0.015, head_loss - dynamic_target_tail)
     pct_by_level = ((head_loss - tail_loss) / denom_level) * 100.0
     raw_conv_pct = max(0.0, (0.55 * pct_by_drop + 0.45 * pct_by_level))
@@ -1831,44 +1834,44 @@ def _render_likeness_health_card(run: training_repo.TrainingRun, df: pd.DataFram
     convergence_pct = raw_conv_pct * warmup_gate
     bar_fill_pct = min(100.0, max(2.0, convergence_pct))
 
-    # Estado del indicador de pérdida vs Agosto
+    # Estado del indicador de pérdida vs promedio histórico
     if len(raw_losses) < 25:
         bench_color = "#38bdf8"
         bench_badge = "⏳ CALIBRANDO VENTANA INICIAL (Warmup de 50 updates)"
         bench_msg = (
             f"Estabilizando la distribución de <b>sigma</b> (llevas {len(raw_losses)}/50 updates de la ventana inicial). "
-            f"Meta objetivo de <b>vu_bd_v1</b>: <b>{dynamic_target_tail:.4f}</b> (faltan <b>-{remaining_to_target:.4f}</b>)."
+            f"Meta histórica (promedio de las mejores): <b>{dynamic_target_tail:.4f}</b> (faltan <b>-{remaining_to_target:.4f}</b>)."
         )
     elif convergence_pct < 45.0 or tail_loss > 0.115:
         bench_color = "#ef4444"
         bench_badge = "🔴 LEJOS DE LA META (Sub-entrenado)"
         bench_msg = (
-            f"Te faltan <b>-{remaining_to_target:.4f}</b> puntos de caída en Loss para llegar al nivel de "
-            f"<b>vu_bd_v1</b> ({dynamic_target_tail:.4f}). "
-            f"Caída actual: <b>{-loss_drop:+.4f}</b> vs <b>-{_AUG_REF_DROP_TARGET:.4f}</b> en Agosto."
+            f"Te faltan <b>-{remaining_to_target:.4f}</b> puntos de caída en Loss para llegar al nivel "
+            f"histórico ({dynamic_target_tail:.4f}). "
+            f"Caída actual: <b>{-loss_drop:+.4f}</b> vs <b>-{_REF_DROP_TARGET:.4f}</b> en el promedio histórico."
         )
-    elif convergence_pct < 80.0 and tail_loss > _AUG_REF_TAIL_BAND_HIGH:
+    elif convergence_pct < 80.0 and tail_loss > _REF_TAIL_BAND_HIGH:
         bench_color = "#f59e0b"
-        bench_badge = "🟠 ACERCÁNDOSE A VALORES DE AGOSTO"
+        bench_badge = "🟠 ACERCÁNDOSE AL PROMEDIO HISTÓRICO"
         bench_msg = (
-            f"Vas al <b>{convergence_pct:.0f}%</b> de la convergencia de Agosto. "
-            f"Faltan <b>-{remaining_to_band:.4f}</b> para entrar en la banda óptima de <b>vu_bd_v1</b> "
-            f"(≤ {_AUG_REF_TAIL_BAND_HIGH:.4f}) y <b>-{remaining_to_target:.4f}</b> para el punto dulce ({dynamic_target_tail:.4f})."
+            f"Vas al <b>{convergence_pct:.0f}%</b> de la convergencia histórica. "
+            f"Faltan <b>-{remaining_to_band:.4f}</b> para entrar en la banda óptima histórica "
+            f"(≤ {_REF_TAIL_BAND_HIGH:.4f}) y <b>-{remaining_to_target:.4f}</b> para el punto dulce ({dynamic_target_tail:.4f})."
         )
-    elif tail_loss >= _AUG_REF_TAIL_BAND_LOW and convergence_pct <= 130.0:
+    elif tail_loss >= _REF_TAIL_BAND_LOW and convergence_pct <= 130.0:
         bench_color = "#10b981"
-        bench_badge = "🟢 EN ZONA DE ÉXITO DE AGOSTO (vu_bd_v1 / an_bd_v1)"
+        bench_badge = "🟢 EN ZONA DE ÉXITO HISTÓRICA"
         bench_msg = (
             f"¡Objetivo alcanzado! Tu Loss media reciente (<b>{tail_loss:.4f}</b>) y caída acumulada "
-            f"(<b>{-loss_drop:+.4f}</b>) ya están dentro del rango exacto de las mejores corridas de Agosto "
-            f"(<b>{_AUG_REF_TAIL_BAND_LOW:.3f} – {_AUG_REF_TAIL_BAND_HIGH:.3f}</b>)."
+            f"(<b>{-loss_drop:+.4f}</b>) ya están dentro del rango exacto de las mejores corridas históricas "
+            f"(<b>{_REF_TAIL_BAND_LOW:.3f} – {_REF_TAIL_BAND_HIGH:.3f}</b>)."
         )
     else:
         bench_color = "#c084fc"
-        bench_badge = "🟣 POR DEBAJO DEL PISO DE AGOSTO (Riesgo Overfitting)"
+        bench_badge = "🟣 POR DEBAJO DEL PISO HISTÓRICO (Riesgo Overfitting)"
         bench_msg = (
-            f"La Loss reciente (<b>{tail_loss:.4f}</b>) ya bajó más allá del piso histórico de Agosto "
-            f"(<b>{_AUG_REF_TAIL_BAND_LOW:.4f}</b>). Evalúa el último checkpoint guardado antes de seguir."
+            f"La Loss reciente (<b>{tail_loss:.4f}</b>) ya bajó más allá del piso histórico "
+            f"(<b>{_REF_TAIL_BAND_LOW:.4f}</b>). Evalúa el último checkpoint guardado antes de seguir."
         )
 
     # Grad norm p50 check (usando los últimos 25 updates para reflejar el estado actual tras el warmup)
@@ -1876,16 +1879,16 @@ def _render_likeness_health_card(run: training_repo.TrainingRun, df: pd.DataFram
     gnorm_p50 = float(recent_gnorms.median()) if not recent_gnorms.empty else 0.0
     if gnorm_p50 > 0:
         if current_step < 200 and gnorm_p50 < 0.012:
-            gnorm_status = f"⏳ Rampa Warmup ({gnorm_p50:.4f} -> {_AUG_REF_GNORM_P50:.4f})"
+            gnorm_status = f"⏳ Rampa Warmup ({gnorm_p50:.4f} -> {_REF_GNORM_P50:.4f})"
             gnorm_color = "#38bdf8"
         elif gnorm_p50 < 0.006:
-            gnorm_status = f"⚠️ Bajo ({gnorm_p50:.4f} vs {_AUG_REF_GNORM_P50:.4f})"
+            gnorm_status = f"⚠️ Bajo ({gnorm_p50:.4f} vs {_REF_GNORM_P50:.4f})"
             gnorm_color = "#f87171"
         elif gnorm_p50 <= 0.030:
-            gnorm_status = f"✓ Óptimo ({gnorm_p50:.4f} ≈ Agosto {_AUG_REF_GNORM_P50:.4f})"
+            gnorm_status = f"✓ Óptimo ({gnorm_p50:.4f} ≈ histórico {_REF_GNORM_P50:.4f})"
             gnorm_color = "#10b981"
         else:
-            gnorm_status = f"⚡ Alto ({gnorm_p50:.4f} vs {_AUG_REF_GNORM_P50:.4f})"
+            gnorm_status = f"⚡ Alto ({gnorm_p50:.4f} vs {_REF_GNORM_P50:.4f})"
             gnorm_color = "#fbbf24"
     else:
         gnorm_status = "N/A"
@@ -1981,12 +1984,12 @@ def _render_likeness_health_card(run: training_repo.TrainingRun, df: pd.DataFram
                 <span style="font-size: 0.90rem; font-weight: 700; color: #38bdf8;">{tail_loss:.4f} <span style="font-size:{_FS_SUB}; color:#94a3b8;">(inicio {head_loss:.4f} · avg {recent_loss:.4f})</span></span>
             </div>
             <div style="background: rgba(0,0,0,0.25); padding: 6px 10px; border-radius: 6px;">
-                <span style="font-size: {_FS_LABEL}; color: #94a3b8; display: block; text-transform: uppercase; font-weight: 600;">🎯 Meta Agosto (vu_bd_v1)</span>
+                <span style="font-size: {_FS_LABEL}; color: #94a3b8; display: block; text-transform: uppercase; font-weight: 600;">🎯 Meta histórica (mejores)</span>
                 <span style="font-size: 0.90rem; font-weight: 700; color: {bench_color};">{dynamic_target_tail:.4f} <span style="font-size:{_FS_SUB}; color:#cbd5e1;">(faltan -{remaining_to_target:.4f})</span></span>
             </div>
             <div style="background: rgba(0,0,0,0.25); padding: 6px 10px; border-radius: 6px;">
                 <span style="font-size: {_FS_LABEL}; color: #94a3b8; display: block; text-transform: uppercase; font-weight: 600;">📉 Caída Δ Loss / Grad Norm</span>
-                <span style="font-size: 0.84rem; font-weight: 700; color: {gnorm_color};">Δ {-loss_drop:+.4f} <span style="font-size:{_FS_SUB}; color:#cbd5e1;">(meta -0.045) · {gnorm_status}</span></span>
+                <span style="font-size: 0.84rem; font-weight: 700; color: {gnorm_color};">Δ {-loss_drop:+.4f} <span style="font-size:{_FS_SUB}; color:#cbd5e1;">(meta -{_REF_DROP_TARGET:.3f}) · {gnorm_status}</span></span>
             </div>
         </div>
         <div style="background: rgba(0,0,0,0.32); border: 1px solid rgba(255,255,255,0.10); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px;">
@@ -1995,7 +1998,7 @@ def _render_likeness_health_card(run: training_repo.TrainingRun, df: pd.DataFram
                     {bench_badge}
                 </span>
                 <span style="font-size: {_FS_BODY}; font-weight: 700; color: #f8fafc;">
-                    Progreso hacia Loss de Agosto: {convergence_pct:.1f}%
+                    Progreso hacia Loss histórica: {convergence_pct:.1f}%
                 </span>
             </div>
             <div style="width: 100%; height: 10px; background: rgba(255,255,255,0.08); border-radius: 999px; overflow: hidden; margin-bottom: 6px;">
@@ -2034,7 +2037,7 @@ def _render_run_body(run: training_repo.TrainingRun) -> None:
                 chart_df["loss_tendencia_50"] = (
                     df["loss"].astype(float).rolling(window=min(50, max(3, len(df) // 3)), min_periods=1).mean().values
                 )
-                chart_df["meta_agosto_vu_bd_v1 (0.088)"] = _AUG_REF_TAIL_TARGET
+                chart_df[f"meta_historica_mejores ({_REF_TAIL_TARGET:.3f})"] = _REF_TAIL_TARGET
                 st.line_chart(chart_df)
         except pd.errors.EmptyDataError:
             pass
