@@ -18,7 +18,7 @@ from pydantic import ValidationError
 import state
 from components import image_zoom
 from feature_pipeline.application import dataset_service, export_service, training_service
-from feature_pipeline.domain import naming
+from feature_pipeline.domain import cost, naming
 from feature_pipeline.domain.curation_report import Tier, WeightProfile, tier_counts
 from feature_pipeline.domain.models import DatasetSample, IngestionRun
 from feature_pipeline.infrastructure import checkpoint_files
@@ -392,7 +392,7 @@ def render() -> None:
     elif mode == MODE_BRANCH:
         _render_fork_form(run, fork_points, busy=busy)
     else:
-        _render_new_run_form(run, busy=busy)
+        _render_new_run_form(run, busy=busy, train_runs=train_runs)
 
 
 def _render_status_strip(
@@ -419,26 +419,45 @@ def _render_status_strip(
         return
     if train_runs:
         latest = train_runs[0]  # newest first
-        st.caption(f"Last run: {latest.status} · {latest.finished_at or 'in progress'}")
-        if latest.status == "completed":
-            _, latest_loras = _list_run_loras(latest)
-            if latest_loras:
-                col_sel, col_btn = st.columns([3, 2], vertical_alignment="bottom")
-                with col_sel:
-                    chosen = st.selectbox(
-                        "LoRA a descargar",
-                        latest_loras,
-                        index=0,
-                        format_func=_format_lora_option,
-                        key=f"header_lora_select_{latest.training_run_id}",
-                    )
-                with col_btn:
-                    if chosen is not None:
-                        _render_lora_download_control(
-                            chosen.path,
-                            key_prefix=f"header_lora_{latest.training_run_id}",
-                            label=f"Descargar {chosen.path.name}",
-                        )
+        _render_last_run_card(latest)
+
+
+def _render_last_run_card(latest: training_repo.TrainingRun) -> None:
+    """What the previous training left behind, folded away: it is a result, not a setting.
+
+    Sits above the launch form, so open by default it pushed every setting down by a
+    selector and a download row before the operator had decided to download anything.
+    """
+    icon = {"completed": ":material/check_circle:", "failed": ":material/error:",
+            "stopped": ":material/stop_circle:"}.get(latest.status, ":material/history:")
+    when = f" · {latest.finished_at:%d %b %H:%M}" if latest.finished_at else ""
+    steps = f" · {latest.steps_executed:,} pasos" if latest.steps_executed else ""
+    with st.expander(f"Último entrenamiento · {latest.status}{when}{steps}", icon=icon):
+        if latest.status != "completed":
+            if latest.error_message:
+                st.caption(f":material/warning: {latest.error_message}")
+            return
+        _, latest_loras = _list_run_loras(latest)
+        if not latest_loras:
+            st.caption("No hay archivos .safetensors para descargar.")
+            return
+        col_sel, col_btn = st.columns([3, 2], vertical_alignment="center")
+        with col_sel:
+            chosen = st.selectbox(
+                "LoRA a descargar",
+                latest_loras,
+                index=0,
+                format_func=_format_lora_option,
+                key=f"header_lora_select_{latest.training_run_id}",
+                label_visibility="collapsed",
+            )
+        with col_btn:
+            if chosen is not None:
+                _render_lora_download_control(
+                    chosen.path,
+                    key_prefix=f"header_lora_{latest.training_run_id}",
+                    label="Descargar",
+                )
 
 
 def _render_mode_selector(
@@ -548,7 +567,60 @@ def _render_version_conflict_notice(
         st.rerun()
 
 
-def _render_new_run_form(run: IngestionRun, *, busy: bool) -> None:
+# Pegada al borde inferior para que el botón de lanzar y el resumen de lo que se va a
+# lanzar sigan visibles mientras se recorren los hiperparámetros.
+_LAUNCH_BAR_CSS = """
+<style>
+[class*="st-key-launchbar_"] {
+    position: sticky;
+    bottom: 0.75rem;
+    z-index: 90;
+    padding: 0.6rem 0.9rem;
+    border: 1px solid rgba(75, 158, 255, 0.55);
+    border-radius: 12px;
+    background: rgba(30, 41, 59, 0.94);
+    backdrop-filter: blur(6px);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
+}
+</style>
+"""
+
+
+def _estimate_run(train_runs: list[training_repo.TrainingRun], total_steps: int) -> str:
+    """Expected wall-clock (and cost, if a rate is configured) from this dataset's own history.
+
+    Seconds per step come from the five most recent completed runs' wall clock, the
+    median of them, so one run on a different resolution does not drag the figure. It
+    is deliberately an estimate of *this* dataset on *this* GPU: resolution and
+    offload settings move it by a factor of two or more, which the range shows.
+    """
+    usable = [
+        r for r in train_runs  # newest first
+        if r.status == "completed" and r.duration_seconds and r.steps_executed and r.steps_executed >= 500
+    ][:5]
+    per_step = sorted(r.duration_seconds / r.steps_executed for r in usable)  # type: ignore[operator]
+    if not per_step:
+        return ""
+    median = per_step[len(per_step) // 2]
+    seconds = median * total_steps
+    hours, minutes = divmod(int(seconds // 60), 60)
+    basis = (
+        "tu última corrida" if len(per_step) == 1
+        else f"tus últimas {len(per_step)} corridas, rango {per_step[0]:.1f}–{per_step[-1]:.1f}"
+    )
+    text = f"Estimado ~{hours} h {minutes:02d} min ({median:.1f} s/paso según {basis})"
+    rate = cost.gpu_hourly_rate()
+    if rate is not None:
+        text += f" · ~${cost.estimate_cost(seconds, rate)}"
+    return text
+
+
+def _render_new_run_form(
+    run: IngestionRun,
+    *,
+    busy: bool,
+    train_runs: list[training_repo.TrainingRun] | None = None,
+) -> None:
     """Train this dataset from step 0, with every hyperparameter open to change.
 
     The only mode that collects the full set — resume and branch both pin them to the
@@ -561,30 +633,34 @@ def _render_new_run_form(run: IngestionRun, *, busy: bool) -> None:
         "Branch."
     )
 
-    model_choice = st.radio(
-        "Base Model Architecture",
-        ["Krea 2 (Image DiT)", "LTX 2.3 (Spatio-Temporal DiT)"],
-        index=None,
-        horizontal=True,
-        key=f"target_model_choice_{run.run_id}",
-        help="Selecciona el modelo base para el entrenamiento LoRA.",
-    )
-
-    if model_choice is None:
-        st.info("👈 Selecciona una arquitectura de modelo base (**Krea 2** o **LTX 2.3**) para continuar.")
-        return
-
-    is_ltx = "LTX 2.3" in model_choice
-    target_model: training_service.ModelArch = "ltx23" if is_ltx else "krea2"
-
-    # Status check of local model weights in training_runtime or custom path
-    model_status = check_model_status(target_model)
-    if model_status.is_ready:
-        st.success(
-            f":material/check_circle: Modelo **{target_model.upper()}** listo en: `{model_status.model_dir}` "
-            f"({model_status.disk_size_gb:.1f} GB)"
+    arch_options = ["Krea 2 (Image DiT)", "LTX 2.3 (Spatio-Temporal DiT)"]
+    with st.container(horizontal=True, vertical_alignment="center"):
+        model_choice = st.segmented_control(
+            "Base Model Architecture",
+            arch_options,
+            default=arch_options[0],
+            required=True,
+            format_func=lambda option: option.split(" (")[0],
+            key=f"arch_choice_{run.run_id}",
+            help="Selecciona el modelo base para el entrenamiento LoRA.",
+            label_visibility="collapsed",
         )
-    else:
+        is_ltx = bool(model_choice and "LTX 2.3" in model_choice)
+        target_model: training_service.ModelArch = "ltx23" if is_ltx else "krea2"
+        # Status check of local model weights in training_runtime or custom path.
+        # One badge when all is well; the full explanation only when something is missing.
+        model_status = check_model_status(target_model)
+        if model_status.is_ready:
+            st.badge(
+                f"{target_model.upper()} listo · {model_status.disk_size_gb:.1f} GB",
+                icon=":material/check_circle:",
+                color="green",
+                help=str(model_status.model_dir),
+            )
+        else:
+            st.badge(f"{target_model.upper()} no encontrado", icon=":material/warning:", color="orange")
+
+    if not model_status.is_ready:
         st.warning(
             f":material/warning: El modelo base **{target_model.upper()}** no se encontró en `{model_status.model_dir}`. "
             f"Faltan componentes: {', '.join(model_status.missing_items)}"
@@ -687,19 +763,18 @@ def _render_new_run_form(run: IngestionRun, *, busy: bool) -> None:
     active_count = sum(1 for s in run.concept.samples if not s.is_excluded)
     excluded_count = len(run.concept.samples) - active_count
 
-    with st.container(horizontal=True):
-        st.caption(
-            f":material/check_circle: **{active_count} imágenes activas de Curate** listas para entrenar con prefijo: **`{active_trigger}, ...`**"
-            + (f" ({excluded_count} excluidas en Curate)" if excluded_count else "")
-            + f" · Checkpoint: **`{st.session_state.get(ckpt_widget_key, active_trigger)}_step_N.safetensors`**"
+    if st.button(
+        "Reescribir .txt del dataset con este Trigger Word",
+        icon=":material/sync:",
+        type="tertiary",
+        key=f"force_sync_txt_{run.run_id}",
+    ):
+        updated = training_service.sync_dataset_captions_with_trigger_word(
+            dataset_dir, active_trigger, old_trigger_word=current_concept_trigger
         )
-        if st.button("⚡ Reescribir .txt del dataset con este Trigger Word", icon=":material/sync:", key=f"force_sync_txt_{run.run_id}"):
-            updated = training_service.sync_dataset_captions_with_trigger_word(
-                dataset_dir, active_trigger, old_trigger_word=current_concept_trigger
-            )
-            state.update_concept_trigger_word(run.run_id, active_trigger)
-            st.success(f"✓ {updated} archivo(s) .txt actualizados con '{active_trigger}, ' al inicio.")
-            st.rerun()
+        state.update_concept_trigger_word(run.run_id, active_trigger)
+        st.success(f"✓ {updated} archivo(s) .txt actualizados con '{active_trigger}, ' al inicio.")
+        st.rerun()
 
     with _db() as conn:
         val_res = training_service.validate_trigger_word_uniqueness(
@@ -1157,10 +1232,28 @@ def _render_new_run_form(run: IngestionRun, *, busy: bool) -> None:
         )
     )
 
-    if st.button(
-        "Start training", icon=":material/play_arrow:",
-        disabled=start_disabled, help=start_help,
-    ):
+    st.html(_LAUNCH_BAR_CSS)
+    ckpt_name = str(st.session_state.get(ckpt_widget_key) or active_trigger)
+    with st.container(key=f"launchbar_{run.run_id}"):
+        summary_col, start_col = st.columns([5, 1.4], vertical_alignment="center")
+        with summary_col:
+            st.markdown(
+                f"**{active_count}** imágenes"
+                + (f" ({excluded_count} excluidas)" if excluded_count else "")
+                + f" · trigger `{active_trigger}` · `{ckpt_name}_step_N.safetensors` · "
+                f"**{target_model.upper()}** · **{int(config['total_steps']):,}** pasos"
+            )
+            estimate = _estimate_run(train_runs or [], int(config["total_steps"]))
+            if estimate:
+                st.caption(estimate)
+        with start_col:
+            start_clicked = st.button(
+                "Start training", icon=":material/play_arrow:", type="primary",
+                disabled=start_disabled, help=start_help, width="stretch",
+                key=f"start_training_{run.run_id}",
+            )
+
+    if start_clicked:
         checkpoint_name = naming.slugify(config["checkpoint_name"] or "")
         if not checkpoint_name:
             st.error("El nombre del checkpoint es obligatorio.")
@@ -2093,8 +2186,9 @@ def _render_lora_download_control(path: Path, key_prefix: str, label: str) -> No
             key=f"{key_prefix}_dl_{path.name}",
         )
     elif st.button(
-        f"Preparar descarga · {path.name}",
+        "Preparar descarga",
         icon=":material/download:",
+        help=path.name,
         key=f"{key_prefix}_prep_{path.name}",
     ):
         st.session_state[ready_key] = str(path)
