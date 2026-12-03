@@ -4,6 +4,7 @@ Renders whichever dataset is active in the context bar.
 """
 
 import hashlib
+import html
 from pathlib import Path
 
 import streamlit as st
@@ -208,20 +209,86 @@ def _render_normalize_dialog(run: IngestionRun, visible: list[DatasetSample]) ->
 
 _DROPZONE_CSS = """
 <style>
-[class*="st-key-curate_dropzone_"] [data-testid="stFileUploaderDropzone"] {
-    padding: 0.45rem 0.9rem !important;
-    min-height: 2.6rem !important;
-    border: 1.5px dashed rgba(128, 128, 128, 0.45) !important;
-    border-radius: 0.55rem !important;
-    transition: border-color 0.15s ease, background-color 0.15s ease !important;
+/* El uploader sigue en el DOM (el script de arrastrar-y-soltar de toda la página lo
+   usa como destino) pero ya no ocupa una fila: el botón «Añadir» es la entrada visible. */
+[class*="st-key-curate_dropzone_"] {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
 }
-[class*="st-key-curate_dropzone_"] [data-testid="stFileUploaderDropzone"]:hover {
-    border-color: #4b9eff !important;
-    background-color: rgba(75, 158, 255, 0.06) !important;
+/* Tarjetas del grid: imagen 25 % más pequeña (centrada) y caption con fuente 10 % menor. */
+[class*="st-key-zoomframe_gallery_"] {
+    width: 82% !important;
+    margin-inline: auto;
 }
-/* Hide uploaded file pills because files are ingested immediately on drop */
-[class*="st-key-curate_dropzone_"] [data-testid="stFileUploaderFile"] {
-    display: none !important;
+/* Tarjeta: esquinas suaves; excluida atenuada; seleccionada con borde de acento. */
+[class*="st-key-card_"] {
+    position: relative;
+    border-radius: 12px !important;
+    padding: 0.5rem !important;
+    gap: 0.3rem !important;
+    transition: opacity 0.15s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+}
+[class*="st-key-card_"]:hover {
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+}
+[class*="st-key-card_s0e1_"], [class*="st-key-card_s1e1_"] {
+    opacity: 0.45;
+}
+[class*="st-key-card_s0e1_"]:hover, [class*="st-key-card_s1e1_"]:hover {
+    opacity: 0.85;
+}
+[class*="st-key-card_s1"] {
+    border: 2px solid #4b9eff !important;
+    box-shadow: 0 0 0 3px rgba(75, 158, 255, 0.22);
+}
+/* Compactar: botones de la cabecera más bajos y sin margen extra en el nombre. */
+[class*="st-key-card_"] button {
+    min-height: 1.75rem;
+}
+[class*="st-key-card_"] [data-testid="stHtml"] {
+    line-height: 1;
+}
+/* Controles flotando sobre la imagen: selección (arriba derecha) y excluir (arriba izquierda). */
+[class*="st-key-cardsel_"], [class*="st-key-cardexc_"] {
+    position: absolute;
+    top: 0.4rem;
+    z-index: 5;
+    width: auto !important;
+    padding: 0.15rem 0.3rem;
+    border-radius: 8px;
+    background: rgba(15, 23, 42, 0.62);
+    backdrop-filter: blur(4px);
+}
+[class*="st-key-cardsel_"] { right: 0.4rem; }
+[class*="st-key-cardexc_"] { left: 0.4rem; }
+[class*="st-key-cardexc_"] button { min-height: 1.5rem; }
+/* Barra de selección: se queda fija arriba al desplazarse por el grid. */
+[class*="st-key-selbar_"] {
+    position: sticky;
+    top: 3.75rem;
+    z-index: 100;
+    padding: 0.45rem 0.8rem;
+    border: 1px solid rgba(75, 158, 255, 0.55);
+    border-radius: 12px;
+    background: rgba(30, 41, 59, 0.94);
+    backdrop-filter: blur(6px);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
+}
+.card-filename {
+    font-size: 0.7rem;
+    text-align: center;
+    opacity: 0.6;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+[class*="st-key-caption_"] textarea {
+    font-size: 0.9em !important;
+    line-height: 1.5 !important;  /* 5 líneas ≈ 95px + padding → height=118 */
 }
 </style>
 """
@@ -498,6 +565,11 @@ def render() -> None:
         width=0,
     )
 
+    trigger = run.concept.trigger_word
+    counts = {name: sum(1 for s in run.concept.samples if test(s, trigger)) for name, test in FILTERS.items()}
+    hide_key = f"gallery_hide_text_{run.run_id}"
+    oversized = state.oversized_samples(run.concept.samples)
+
     toolbar = st.container(horizontal=True, vertical_alignment="center")
     with toolbar:
         chosen_filter = st.segmented_control(
@@ -505,27 +577,60 @@ def render() -> None:
             list(FILTERS),
             default="Active",
             required=True,
+            format_func=lambda name: f"{name} {counts[name]}",
             label_visibility="collapsed",
             key=f"gallery_filter_{run.run_id}",
         )
+
+    samples = [s for s in run.concept.samples if FILTERS[chosen_filter](s, trigger)]
+
+    # Everything below acts on how the grid looks or on what it contains — what acts
+    # on the *selection* lives in the selection bar. All of it must run before the
+    # grid: selecting all writes the checkboxes' session keys, which Streamlit only
+    # allows while those widgets do not yet exist on this run.
+    with toolbar:
+        hide_text = bool(st.session_state.get(hide_key, False))
+        if st.button(
+            "",
+            icon=":material/visibility_off:" if hide_text else ":material/visibility:",
+            type="primary" if hide_text else "tertiary",
+            help="Mostrar las cajas de texto" if hide_text else "Ocultar las cajas de texto de todas las imágenes",
+            key=f"btn_hide_text_{run.run_id}",
+        ):
+            st.session_state[hide_key] = not hide_text
+            st.rerun()
+
+        if st.button(
+            "",
+            icon=":material/select_all:",
+            type="tertiary",
+            help="Seleccionar todas las imágenes mostradas",
+            key=f"btn_select_all_{run.run_id}",
+        ):
+            state.set_selection(run.run_id, samples, True)
+            st.rerun()
+
         with st.popover("", icon=":material/tune:", help="View options"):
             columns_per_row = st.select_slider(
                 "Columns", options=[2, 3, 4, 5, 6], value=4, key=f"gallery_cols_{run.run_id}"
             )
 
-    trigger = run.concept.trigger_word
-    samples = [s for s in run.concept.samples if FILTERS[chosen_filter](s, trigger)]
+        # Not a permanent button: it has nothing to do until an image is oversized.
+        if oversized and st.button(
+            f"Normalizar {len(oversized)}",
+            icon=":material/photo_size_select_large:",
+            help=f"Reducir a {state.MAX_TRAINING_SIDE}px el lado mayor de las {len(oversized)} "
+            "imágenes que lo superan",
+            key=f"btn_normalize_{run.run_id}",
+        ):
+            _render_normalize_dialog(run, samples)
 
-    # Rendered into the same toolbar row as the filters above. Also needs to run
-    # before the grid: selecting all writes the checkboxes' session keys, which
-    # Streamlit only allows while those widgets do not yet exist on this run.
-    recaption_panel.render_toolbar(run, samples, container=toolbar)
-
-    with toolbar:
+        # Icon-only to cut noise; the F2 handler finds it by key, so keep the key.
         if st.button(
-            "Captions (F2)",
+            "",
             icon=":material/find_replace:",
-            help="Reemplazar o añadir una palabra en los captions (F2)",
+            type="tertiary",
+            help="Captions (F2): reemplazar o añadir una palabra en los captions",
             key=f"btn_rename_{run.run_id}",
         ):
             _render_caption_dialog(run, samples)
@@ -533,21 +638,12 @@ def render() -> None:
         if st.button(
             "Añadir",
             icon=":material/add_photo_alternate:",
-            help="Añadir imágenes a este dataset sin perder la curación",
+            type="primary",
+            help="Añadir imágenes a este dataset sin perder la curación (también puedes "
+            "soltarlas en cualquier parte de esta pantalla)",
             key=f"btn_append_{run.run_id}",
         ):
             _render_append_dialog(run)
-
-        oversized = state.oversized_samples(run.concept.samples)
-        if st.button(
-            f"Normalizar ({len(oversized)})" if oversized else "Normalizar",
-            icon=":material/photo_size_select_large:",
-            help=f"Reducir a {state.MAX_TRAINING_SIDE}px el lado mayor de las imágenes "
-            "que lo superan",
-            disabled=not oversized,
-            key=f"btn_normalize_{run.run_id}",
-        ):
-            _render_normalize_dialog(run, samples)
 
     drop_v = st.session_state.get(_dropzone_version_key(run.run_id), 0)
     dropped_files = st.file_uploader(
@@ -569,34 +665,103 @@ def render() -> None:
             st.caption(f"No images match '{chosen_filter}'.")
         return
 
+    _render_selection_bar(run, samples)
+
     thumbnail_size = state.thumbnail_size_for_columns(columns_per_row)
     for row_start in range(0, len(samples), columns_per_row):
         row = samples[row_start : row_start + columns_per_row]
         for column, sample in zip(st.columns(columns_per_row), row):
             with column:
-                _render_card(sample, run, thumbnail_size)
+                _render_card(sample, run, thumbnail_size, hide_text)
 
 
-def _render_card(sample: DatasetSample, run: IngestionRun, thumbnail_size: int) -> None:
-    image_zoom.clickable_thumbnail(
-        sample.image_path,
-        f"gallery_{run.run_id}_{sample.sample_id}",
-        sample=sample,
-        run_id=run.run_id,
-        tooltip=Path(sample.image_path).name,
-        size=thumbnail_size,
-    )
+def _render_selection_bar(run: IngestionRun, visible: list[DatasetSample]) -> None:
+    """Sticky bar with the batch actions, shown only while something is selected.
 
-    with st.container(horizontal=True, vertical_alignment="center"):
+    Runs before the grid: every action here writes the checkboxes' session keys,
+    which Streamlit only allows while those widgets do not yet exist on this run.
+    """
+    selected = state.selected_samples(run)
+    if not selected:
+        return
+
+    selected_ids = {s.sample_id for s in selected}
+    to_restore = [s for s in selected if s.is_excluded]
+    to_exclude = [s for s in selected if not s.is_excluded]
+
+    with st.container(
+        key=f"selbar_{run.run_id}", horizontal=True, vertical_alignment="center"
+    ):
+        st.markdown(f"**{len(selected)}** seleccionada(s)")
+
+        if st.button("Todo", type="tertiary", icon=":material/select_all:",
+                     help="Seleccionar todas las imágenes mostradas",
+                     key=f"selbar_all_{run.run_id}"):
+            state.set_selection(run.run_id, visible, True)
+            st.rerun()
+
+        if st.button("Invertir", type="tertiary", icon=":material/flip:",
+                     help="Invertir la selección entre las imágenes mostradas",
+                     key=f"selbar_invert_{run.run_id}"):
+            state.set_selection(run.run_id, [s for s in visible if s.sample_id not in selected_ids], True)
+            state.set_selection(run.run_id, [s for s in visible if s.sample_id in selected_ids], False)
+            st.rerun()
+
+        if to_exclude and st.button(
+            f"Excluir {len(to_exclude)}", type="tertiary", icon=":material/block:",
+            help="Dejar las seleccionadas fuera del dataset",
+            key=f"selbar_exclude_{run.run_id}",
+        ):
+            state.set_excluded([s.sample_id for s in to_exclude], True)
+            state.set_selection(run.run_id, selected, False)
+            st.rerun()
+
+        if to_restore and st.button(
+            f"Restaurar {len(to_restore)}", type="tertiary", icon=":material/undo:",
+            help="Devolver las seleccionadas al dataset",
+            key=f"selbar_restore_{run.run_id}",
+        ):
+            state.set_excluded([s.sample_id for s in to_restore], False)
+            state.set_selection(run.run_id, selected, False)
+            st.rerun()
+
+        if st.button("Limpiar", type="tertiary", icon=":material/close:",
+                     help="Quitar la selección",
+                     key=f"selbar_clear_{run.run_id}"):
+            state.set_selection(run.run_id, run.concept.samples, False)
+            st.rerun()
+
+        recaption_panel.render_action(run, selected)
+
+
+def _render_card(
+    sample: DatasetSample, run: IngestionRun, thumbnail_size: int, hide_text: bool = False
+) -> None:
+    # The flags live in the container's key so CSS can style the card by state
+    # (selected = accent border, excluded = dimmed). Containers hold no state of
+    # their own, so a key that changes with the flags costs nothing.
+    selected = bool(st.session_state.get(state.selection_key(run.run_id, sample.sample_id)))
+    card_key = f"card_s{int(selected)}e{int(sample.is_excluded)}_{run.run_id}_{sample.sample_id}"
+    with st.container(border=True, key=card_key):
+        _render_card_body(sample, run, thumbnail_size, hide_text)
+
+
+def _render_card_body(
+    sample: DatasetSample, run: IngestionRun, thumbnail_size: int, hide_text: bool = False
+) -> None:
+    # First in the card but taken out of the flow by CSS (`st-key-cardsel_`): it
+    # floats over the image's top-right corner, where selection checkboxes live.
+    with st.container(key=f"cardsel_{run.run_id}_{sample.sample_id}"):
         st.checkbox(
             Path(sample.image_path).name,
             key=state.selection_key(run.run_id, sample.sample_id),
             help="Select for batch recaptioning",
             label_visibility="collapsed",
         )
-        st.caption(_status(sample))
 
-        excluded = sample.is_excluded
+    # Excluir/restaurar: también flotante, en la esquina superior izquierda.
+    excluded = sample.is_excluded
+    with st.container(key=f"cardexc_{run.run_id}_{sample.sample_id}"):
         if st.button(
             "",
             icon=":material/undo:" if excluded else ":material/block:",
@@ -607,19 +772,48 @@ def _render_card(sample: DatasetSample, run: IngestionRun, thumbnail_size: int) 
             state.set_excluded([sample.sample_id], not excluded)
             st.rerun()
 
-    caption_key = state.caption_widget_key(run.run_id, sample.sample_id)
-    st.text_area(
-        "Caption",
-        value=sample.caption,
-        key=caption_key,
-        height=68,
-        label_visibility="collapsed",
-        on_change=state.persist_caption,
-        args=(sample.sample_id, caption_key),
+    image_zoom.clickable_thumbnail(
+        sample.image_path,
+        f"gallery_{run.run_id}_{sample.sample_id}",
+        sample=sample,
+        run_id=run.run_id,
+        tooltip=Path(sample.image_path).name,
+        size=thumbnail_size,
     )
+
+    # Tamaño/estado centrado bajo la imagen.
+    with st.container(horizontal=True, horizontal_alignment="center", vertical_alignment="center"):
+        label, color = _status_badge(sample)
+        st.badge(label, color=color)
+
+    if not hide_text:
+        caption_key = state.caption_widget_key(run.run_id, sample.sample_id)
+        st.text_area(
+            "Caption",
+            value=sample.caption,
+            key=caption_key,
+            height=118,
+            label_visibility="collapsed",
+            on_change=state.persist_caption,
+            args=(sample.sample_id, caption_key),
+        )
 
     if not sample.is_valid:
         st.caption("⚠️ " + "; ".join(sample.validation_errors))
+
+    # Nombre al pie: una sola línea, fuente pequeña, con puntos suspensivos si no cabe.
+    filename = html.escape(Path(sample.image_path).name)
+    st.html(f'<div class="card-filename" title="{filename}">{filename}</div>')
+
+
+def _status_badge(sample: DatasetSample) -> tuple[str, str]:
+    if sample.is_excluded:
+        return "excluded", "gray"
+    if sample.is_duplicate:
+        return "duplicate", "orange"
+    if not sample.is_valid:
+        return _status(sample), "red"
+    return _status(sample), "green"
 
 
 def _status(sample: DatasetSample) -> str:

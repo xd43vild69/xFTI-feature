@@ -45,34 +45,8 @@ def render() -> None:
 
         run = state.active_run()
         if run is not None:
-            if st.button(
-                "Rename",
-                icon=":material/edit:",
-                type="tertiary",
-                help="Renombrar el nombre base de este dataset",
-            ):
-                _rename_dataset_dialog(run)
-
             _render_counters(run)
-            _render_details(run)
-
-        if st.button(
-            "Revalidate",
-            icon=":material/rule:",
-            type="tertiary",
-            help="Re-check every dataset against the current validation rules "
-            "(fixes stale verdicts after a rule change)",
-        ):
-            changed = state.revalidate_all_runs()
-            st.session_state["revalidate_message"] = (
-                f"{changed} sample(s) updated." if changed else "Nothing changed."
-            )
-            st.rerun()
-
-        if st.button(
-            "Delete", icon=":material/delete:", type="tertiary", help="Delete this dataset"
-        ):
-            _confirm_delete(selected, labels[selected])
+            _render_menu(run, selected, labels[selected])
 
     if message := st.session_state.pop("revalidate_message", None):
         st.toast(message, icon=":material/rule:")
@@ -90,25 +64,46 @@ def _render_counters(run: IngestionRun) -> None:
     excluded = len(samples) - len(active)
     missing = len(quality.samples_missing_caption(samples, run.concept.trigger_word))
 
-    st.caption(f"{len(active)} images")
+    st.caption(f"{len(active)} images" + (f" · {excluded} excluded" if excluded else ""))
     if duplicates:
         st.badge(f"{duplicates} duplicate", color="orange")
     if missing:
         st.badge(f"{missing} without description", color="orange")
-    if excluded:
-        st.badge(f"{excluded} excluded", color="gray")
 
 
-def _render_details(run: IngestionRun) -> None:
-    with st.popover("", icon=":material/info:", help="Dataset details"):
-        st.caption("Concept")
-        st.write(run.concept.concept_name)
-        st.caption("Trigger word")
-        st.code(run.concept.trigger_word, language=None)
-        st.caption("Source")
-        st.code(run.source_path, language=None)
-        st.caption("Run id")
-        st.code(run.run_id, language=None)
+def _render_menu(run: IngestionRun, run_id: str, label: str) -> None:
+    """Dataset-level actions behind one `⋯`, so they stop competing with curation controls."""
+    with st.popover("", icon=":material/more_horiz:", help="Dataset actions"):
+        if st.button("Rename", icon=":material/edit:", type="tertiary", width="stretch",
+                     help="Renombrar el nombre base de este dataset", key="ctx_rename"):
+            _rename_dataset_dialog(run)
+
+        if st.button(
+            "Revalidate", icon=":material/rule:", type="tertiary", width="stretch",
+            help="Re-check every dataset against the current validation rules "
+            "(fixes stale verdicts after a rule change)",
+            key="ctx_revalidate",
+        ):
+            changed = state.revalidate_all_runs()
+            st.session_state["revalidate_message"] = (
+                f"{changed} sample(s) updated." if changed else "Nothing changed."
+            )
+            st.rerun()
+
+        with st.expander("Details", icon=":material/info:"):
+            st.caption("Concept")
+            st.write(run.concept.concept_name)
+            st.caption("Trigger word")
+            st.code(run.concept.trigger_word, language=None)
+            st.caption("Source")
+            st.code(run.source_path, language=None)
+            st.caption("Run id")
+            st.code(run.run_id, language=None)
+
+        st.divider()
+        if st.button("Delete", icon=":material/delete:", type="tertiary", width="stretch",
+                     help="Delete this dataset", key="ctx_delete"):
+            _confirm_delete(run_id, label)
 
 
 @st.dialog("Renombrar dataset base")

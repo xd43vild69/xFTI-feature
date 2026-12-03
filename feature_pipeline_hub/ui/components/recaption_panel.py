@@ -38,50 +38,32 @@ MODE_HELP = {
 }
 
 
-def render_toolbar(
-    run: IngestionRun,
-    visible: list[DatasetSample],
-    container: "st.delta_generator.DeltaGenerator | None" = None,
-) -> None:
-    """Selection controls plus the recaption action.
+def render_action(run: IngestionRun, selected: list[DatasetSample]) -> None:
+    """The recaption button for the selected images, for the gallery's selection bar.
 
-    Renders into `container` when given, so it shares a row with the
-    gallery's own filter/rename buttons instead of a separate one.
+    Selection itself (count, all/none/invert) lives in the bar, which only exists
+    while something is selected — so this never renders a disabled "Recaption 0".
     """
-    selected = state.selected_samples(run)
+    try:
+        recaption_runner.resolve_environment()
+    except recaption_runner.RecaptionUnavailable as exc:
+        st.caption(f":material/info: {exc}")
+        return
 
-    ctx = container if container is not None else st.container(
-        horizontal=True, vertical_alignment="center"
-    )
-    with ctx:
-        st.caption(f"{len(selected)} selected")
+    training_active = state.is_training_active()
+    if training_active:
+        st.caption(":material/info: GPU busy training — recaption is paused until it finishes.")
 
-        if st.button("All", type="tertiary", help="Select every image shown"):
-            state.set_selection(run.run_id, visible, True)
-            st.rerun()
-
-        if st.button("None", type="tertiary", help="Clear the selection"):
-            state.set_selection(run.run_id, run.concept.samples, False)
-            st.rerun()
-
-        try:
-            recaption_runner.resolve_environment()
-        except recaption_runner.RecaptionUnavailable as exc:
-            st.caption(f":material/info: {exc}")
-            return
-
-        training_active = state.is_training_active()
-        if training_active:
-            st.caption(":material/info: GPU busy training — recaption is paused until it finishes.")
-
-        if st.button(
-            f"Recaption {len(selected)}",
-            icon=":material/auto_awesome:",
-            disabled=not selected or training_active,
-            help="Select images above, then click to choose focus mode and regenerate captions with Qwen3-VL.",
-        ):
-            st.session_state.pop(MODE_KEY, None)
-            _render_recaption_dialog(run, selected)
+    if st.button(
+        f"Recaption {len(selected)}",
+        icon=":material/auto_awesome:",
+        type="primary",
+        disabled=training_active,
+        help="Choose a focus mode and regenerate the captions of the selected images with Qwen3-VL.",
+        key=f"selbar_recaption_{run.run_id}",
+    ):
+        st.session_state.pop(MODE_KEY, None)
+        _render_recaption_dialog(run, selected)
 
 
 @st.dialog("Recaption")
