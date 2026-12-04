@@ -24,7 +24,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from feature_pipeline.application import export_service
-from feature_pipeline.domain import checkpoint_log, cost, image_loss, train_log
+from feature_pipeline.domain import checkpoint_log, cost, image_loss, run_verdict, train_log
 from feature_pipeline.domain.naming import slugify
 from feature_pipeline.domain.worker_contracts import (
     LTX23PrecacheSettings,
@@ -218,6 +218,36 @@ def finalize_dead_run(conn: sqlite3.Connection, run: repo.TrainingRun, *, fallba
         cost_estimate=cost.estimate_cost(gpu_seconds, cost.gpu_hourly_rate()),
         error_message=str(event.get("error", "")),
     )
+
+
+def save_verdict(
+    conn: sqlite3.Connection,
+    training_run_id: str,
+    *,
+    rating: int,
+    best_step: int | None,
+    tags: Sequence[str] = (),
+    note: str = "",
+) -> run_verdict.RunVerdict:
+    """Validate and store the operator's verdict on a run that is no longer running.
+
+    Raises ValueError for an unknown run, a run still in flight (its weights are not
+    final, so judging them would be judging a moving target), or an invalid verdict.
+    """
+    run = repo.get_training_run(conn, training_run_id)
+    if run is None:
+        raise ValueError(f"Unknown training run: {training_run_id}")
+    if run.status == "running":
+        raise ValueError("A run that is still training cannot be given a verdict yet.")
+    verdict = run_verdict.RunVerdict(
+        rating=rating, best_step=best_step, tags=tuple(tags), note=note.strip()
+    )
+    repo.record_verdict(conn, training_run_id, verdict.model_dump(mode="json"))
+    return verdict
+
+
+def clear_verdict(conn: sqlite3.Connection, training_run_id: str) -> None:
+    repo.record_verdict(conn, training_run_id, {})
 
 
 def dataset_dir_for(dataset_name: str) -> Path:

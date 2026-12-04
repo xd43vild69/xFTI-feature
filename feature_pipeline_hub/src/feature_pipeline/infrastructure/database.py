@@ -168,6 +168,10 @@ TRAINING_RUN_COLUMN_MIGRATIONS = {
     # column rather than a key inside metrics_json, because the two files are read
     # independently and either can be present without the other.
     "checkpoint_metrics_json": "TEXT NOT NULL DEFAULT '{}'",
+    # The operator's verdict on the finished run (domain.run_verdict): rating, best
+    # checkpoint step, tags. Its own column, written by its own statement, so a status
+    # change or a metrics refresh can never erase it.
+    "verdict_json": "TEXT NOT NULL DEFAULT '{}'",
     # Experiment-fork lineage (see application/training_service.fork_training).
     # fork_parent_run_id + fork_step is the sibling key: two branches are only
     # comparable when both match. branch_label is the one human-readable axis a

@@ -44,6 +44,8 @@ class TrainingRun:
     branch_label: str = ""
     dataset_content_hash: str = ""
     weight_profile: dict = field(default_factory=dict)
+    # domain.run_verdict as a plain dict, for the same reasons `metrics` is one.
+    verdict: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -171,6 +173,15 @@ def record_train_log_metrics(
         )
 
 
+def record_verdict(conn: sqlite3.Connection, training_run_id: str, verdict: dict) -> None:
+    """Store (or, with an empty dict, clear) the operator's verdict — touching nothing else."""
+    with conn:
+        conn.execute(
+            "UPDATE training_runs SET verdict_json = ? WHERE training_run_id = ?",
+            (json.dumps(verdict), training_run_id),
+        )
+
+
 def get_training_run(conn: sqlite3.Connection, training_run_id: str) -> TrainingRun | None:
     row = conn.execute(
         "SELECT * FROM training_runs WHERE training_run_id = ?", (training_run_id,)
@@ -256,6 +267,7 @@ def _row_to_training_run(row: sqlite3.Row) -> TrainingRun:
         branch_label=row["branch_label"],
         dataset_content_hash=row["dataset_content_hash"],
         weight_profile=_load_metrics(row["weight_profile_json"]),
+        verdict=_load_metrics(row["verdict_json"]),
     )
 
 

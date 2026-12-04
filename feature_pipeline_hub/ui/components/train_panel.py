@@ -18,7 +18,7 @@ from pydantic import ValidationError
 import state
 from components import image_zoom
 from feature_pipeline.application import dataset_service, export_service, training_service
-from feature_pipeline.domain import cost, naming, run_health
+from feature_pipeline.domain import cost, naming, run_health, run_verdict
 from feature_pipeline.domain.curation_report import Tier, WeightProfile, tier_counts
 from feature_pipeline.domain.models import DatasetSample, IngestionRun
 from feature_pipeline.infrastructure import checkpoint_files
@@ -1803,7 +1803,9 @@ def _monitor_run_label(run: training_repo.TrainingRun) -> str:
     if run.branch_label:
         head = f"{head} · branch “{run.branch_label}”"
     when = f"{run.started_at:%Y-%m-%d %H:%M}" if run.started_at else "—"
-    return f"{head} · {run.status} · {when}"
+    stars = run_verdict.parse(run.verdict)
+    rated = f" · {run_verdict.stars(stars)}" if stars else ""
+    return f"{head} · {run.status} · {when}{rated}"
 
 
 def _render_monitor(
@@ -2112,6 +2114,56 @@ def _last_update_line(df: pd.DataFrame, total_steps: int) -> str:
     return "Último update · " + " · ".join(parts)
 
 
+def _render_verdict_form(run: training_repo.TrainingRun) -> None:
+    """Record how the finished run actually turned out — the one thing loss cannot say."""
+    saved = run_verdict.parse(run.verdict)
+    key = f"verdict_{run.training_run_id}"
+    title = f"Tu veredicto · {run_verdict.stars(saved)}" if saved else "Tu veredicto sobre esta corrida"
+    with st.expander(title, expanded=saved is None):
+        st.caption(
+            "Prueba los pesos y anota qué tal quedaron. Con varias corridas anotadas, el historial "
+            "podrá decir qué paso suele ganar y qué ajustes funcionan para tu dataset."
+        )
+        _, files = _list_run_loras(run)
+        steps = sorted({info.step for info in files if info.step > 0})
+        options: list[int | None] = [None, *steps]
+        default_step = saved.best_step if saved and saved.best_step in options else None
+
+        stars_value = st.feedback("stars", key=f"{key}_stars")
+        rating = (stars_value + 1) if stars_value is not None else (saved.rating if saved else None)
+        if saved and stars_value is None:
+            st.caption(f"Valoración guardada: {run_verdict.stars(saved)}")
+        best = st.selectbox(
+            "Mejor checkpoint",
+            options,
+            index=options.index(default_step),
+            format_func=lambda step: "Ninguno sirvió / no lo sé" if step is None else f"paso {step:,}",
+            key=f"{key}_best",
+        )
+        tags = st.pills(
+            "Cómo quedó",
+            list(run_verdict.TAGS),
+            selection_mode="multi",
+            default=list(saved.tags) if saved else [],
+            format_func=lambda tag: run_verdict.TAGS[tag],
+            key=f"{key}_tags",
+        )
+        note = st.text_area("Nota", value=saved.note if saved else "", key=f"{key}_note", height=80)
+
+        save_col, clear_col, _ = st.columns([1, 1, 4])
+        if save_col.button("Guardar", type="primary", disabled=rating is None, key=f"{key}_save"):
+            with _db() as conn:
+                training_service.save_verdict(
+                    conn, run.training_run_id,
+                    rating=int(rating or 0), best_step=best, tags=list(tags or []), note=note,
+                )
+            st.rerun()
+        if saved and clear_col.button("Borrar", key=f"{key}_clear"):
+            with _db() as conn:
+                training_service.clear_verdict(conn, run.training_run_id)
+            st.rerun()
+
+
 def _render_run_body(run: training_repo.TrainingRun) -> None:
     status_line = f"Training · {run.status} · started {run.started_at}"
     if run.duration_seconds:
@@ -2143,6 +2195,9 @@ def _render_run_body(run: training_repo.TrainingRun) -> None:
     log_text = _tail_log(run.log_path)
     with st.expander("Log completo", expanded=df is None):
         st.code(log_text or "Waiting for output…", language=None, height=240)
+
+    if run.status != "running" and run.kind == "train":
+        _render_verdict_form(run)
 
     _render_generated_loras(run)
 
