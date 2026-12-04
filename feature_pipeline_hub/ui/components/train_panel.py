@@ -18,7 +18,7 @@ from pydantic import ValidationError
 import state
 from components import image_zoom
 from feature_pipeline.application import dataset_service, export_service, training_service
-from feature_pipeline.domain import cost, naming
+from feature_pipeline.domain import cost, naming, run_health
 from feature_pipeline.domain.curation_report import Tier, WeightProfile, tier_counts
 from feature_pipeline.domain.models import DatasetSample, IngestionRun
 from feature_pipeline.infrastructure import checkpoint_files
@@ -1866,247 +1866,250 @@ def _render_live_run(training_run_id: str) -> None:
     _render_run_body(run)
 
 
-# Referencias históricas: promedio de las 10 mejores corridas de todo el historial
-# (training_runs, kind='train', >= 800 pasos, no fallidas), ordenadas por caída relativa
-# de loss (head -> tail). Se excluye 86ee48ac (head 0.37: otra escala de loss que
-# distorsiona cualquier media absoluta). Corridas: 9e69e289, 31ca682b, a5c648a5,
-# e121b805, c6e206d0, cdd0007a, 27a454cb, 3b140518, 1b838e07, 0c13c049
-# (ago-2026 a dic-2026). Medias: head 0.1306, tail 0.0889, caída -0.0418, grad_norm p50 0.0146.
-_REF_HEAD_LOSS = 0.1306             # Loss media inicial promedio de las mejores corridas
-_REF_TAIL_TARGET = 0.0889           # Loss media final objetivo (promedio de las mejores)
-_REF_TAIL_BAND_LOW = 0.0583         # Límite inferior saludable antes de sobre-entrenar (media de las 3 colas más bajas)
-_REF_TAIL_BAND_HIGH = 0.1130        # Umbral de entrada a zona de parecido (percentil 75 de las colas)
-_REF_DROP_TARGET = 0.0418           # Caída media de loss (head -> tail) en las mejores corridas
-_REF_GNORM_P50 = 0.0146             # Media de la mediana de grad_norm en las mejores corridas
+_LEVEL_ICON = {
+    "ok": ":green[:material/check_circle:]",
+    "watch": ":orange[:material/warning:]",
+    "problem": ":red[:material/error:]",
+    "unknown": ":gray[:material/hourglass_empty:]",
+}
+_LEVEL_HEADLINE = {
+    "ok": ("Todo normal", "green"),
+    "watch": ("Conviene revisar", "orange"),
+    "problem": ("Hay un problema", "red"),
+    "unknown": ("Calentando…", "gray"),
+}
 
 
-def _render_likeness_health_card(run: training_repo.TrainingRun, df: pd.DataFrame) -> None:
-    """Render a dynamic character likeness health & maturity card with historical-best benchmark comparison."""
-    if df.empty or "step" not in df.columns or "loss" not in df.columns:
-        return
+@st.cache_data(show_spinner=False)
+def _load_peer_curve(csv_path: str) -> tuple[list[int], list[float]]:
+    """A finished run's (step, loss) series. Cached: a completed run's log cannot change."""
+    try:
+        frame = pd.read_csv(csv_path, usecols=["step", "loss"])
+    except (OSError, ValueError, pd.errors.EmptyDataError):
+        return [], []
+    return frame["step"].astype(int).tolist(), frame["loss"].astype(float).tolist()
 
+
+def _peer_runs(run: training_repo.TrainingRun) -> list[training_repo.TrainingRun]:
+    """Earlier completed runs on the same dataset that ran long enough to compare."""
+    with _db() as conn:
+        candidates = training_repo.list_training_runs(conn, run.dataset_run_id)
+    return [
+        other
+        for other in candidates
+        if other.kind == "train"
+        and other.status == "completed"
+        and other.training_run_id != run.training_run_id
+        and run_health.is_usable_peer(other.metrics)
+    ]
+
+
+def _peer_stats(
+    run: training_repo.TrainingRun, peers: list[training_repo.TrainingRun]
+) -> list[dict[str, float]]:
+    stats: list[dict[str, float]] = []
+    for peer in peers:
+        m = peer.metrics
+        entry: dict[str, float] = {}
+        steps = float(m.get("steps_executed") or 0)
+        if steps > 0 and m.get("loss_spike_count") is not None:
+            entry["spike_rate"] = float(m["loss_spike_count"]) / steps
+        # The gradient's scale follows lr and rank, so it is only comparable between runs
+        # that share both; loss spikes and speed do not depend on them that way.
+        same_optimizer = all(
+            peer.config.get(key) == run.config.get(key) for key in ("lr", "lora_rank")
+        )
+        if m.get("grad_norm_p50") and same_optimizer:
+            entry["grad_norm_p50"] = float(m["grad_norm_p50"])
+        if m.get("median_seconds_per_logged_step"):
+            entry["seconds_per_step"] = float(m["median_seconds_per_logged_step"])
+        stats.append(entry)
+    return stats
+
+
+def _render_health_summary(
+    run: training_repo.TrainingRun,
+    df: pd.DataFrame,
+    peers: list[training_repo.TrainingRun],
+    learning: run_health.Learning | None,
+    band: run_health.PeerBand | None,
+) -> None:
+    """Plain-language state of the run: where it is, how long is left, whether to worry."""
     current_step = int(df["step"].iloc[-1])
-    total_steps = int(run.config.get("total_steps") or 1500)
+    total_steps = int(run.config.get("total_steps") or current_step)
     save_every = int(run.config.get("save_every") or 250)
     progress = min(1.0, max(0.0, current_step / max(1, total_steps)))
+    finished = run.status != "running"
+    epoch = int(df["epoch"].iloc[-1]) if "epoch" in df.columns else None
 
-    active_dataset = state.require_active_run()
-    num_images = len(active_dataset.concept.samples) if (active_dataset and active_dataset.concept and active_dataset.concept.samples) else 34
-    num_images = max(1, num_images)
-    effective_epochs = current_step / num_images
+    losses = df["loss"].astype(float).tolist()
+    grad_norms = df["grad_norm"].astype(float).tolist() if "grad_norm" in df.columns else []
+    secs = df["secs"].astype(float).tolist() if "secs" in df.columns else []
+    checks = run_health.health_checks(
+        losses=losses, grad_norms=grad_norms, seconds_per_step=secs, peers=_peer_stats(run, peers)
+    )
+    level = run_health.worst_level(checks)
+    headline, color = _LEVEL_HEADLINE[level]
+    if finished and level == "ok":
+        headline = "Terminó sin incidencias"
 
-    loss_col = "loss_avg" if "loss_avg" in df.columns else "loss"
-    recent_loss = float(df[loss_col].iloc[-1])
-
-    # Cálculo de head_loss y tail_loss (ventana móvil de 50 updates, igual que domain/train_log.py)
-    raw_losses = df["loss"].astype(float)
-    if len(raw_losses) < 40:
-        # En los primeros pasos (<40 updates = paso <160), pocas muestras de sigma distorsionan
-        # la media corta; anclamos contra la referencia inicial histórica (_REF_HEAD_LOSS) y loss_avg
-        observed_head = float(max(raw_losses.mean(), recent_loss))
-        head_loss = 0.5 * observed_head + 0.5 * _REF_HEAD_LOSS
-        tail_loss = float(df[loss_col].iloc[-min(10, len(df)):].mean())
-        dynamic_target_tail = _REF_TAIL_TARGET  # promedio histórico de las mejores corridas
-    else:
-        win = min(50, max(15, len(raw_losses) // 3))
-        head_loss = float(raw_losses.iloc[:win].mean())
-        tail_loss = float(raw_losses.iloc[-win:].mean())
-        dynamic_target_tail = min(_REF_TAIL_BAND_HIGH, max(_REF_TAIL_BAND_LOW, head_loss - _REF_DROP_TARGET))
-
-    loss_drop = max(0.0, head_loss - tail_loss)
-    remaining_to_target = max(0.0, tail_loss - dynamic_target_tail)
-    remaining_to_band = max(0.0, tail_loss - _REF_TAIL_BAND_HIGH)
-
-    # Porcentaje de convergencia hacia el promedio histórico (0% = en head_loss, 100% = alcanzó la meta histórica)
-    pct_by_drop = (loss_drop / _REF_DROP_TARGET) * 100.0 if _REF_DROP_TARGET > 0 else 0.0
-    denom_level = max(0.015, head_loss - dynamic_target_tail)
-    pct_by_level = ((head_loss - tail_loss) / denom_level) * 100.0
-    raw_conv_pct = max(0.0, (0.55 * pct_by_drop + 0.45 * pct_by_level))
-    # Durante el warmup inicial (<160 pasos), ponderamos por el avance de ventana para no inflar por azar de sigma
-    warmup_gate = min(1.0, len(raw_losses) / 40.0)
-    convergence_pct = raw_conv_pct * warmup_gate
-    bar_fill_pct = min(100.0, max(2.0, convergence_pct))
-
-    # Estado del indicador de pérdida vs promedio histórico
-    if len(raw_losses) < 25:
-        bench_color = "#38bdf8"
-        bench_badge = "⏳ CALIBRANDO VENTANA INICIAL (Warmup de 50 updates)"
-        bench_msg = (
-            f"Estabilizando la distribución de <b>sigma</b> (llevas {len(raw_losses)}/50 updates de la ventana inicial). "
-            f"Meta histórica (promedio de las mejores): <b>{dynamic_target_tail:.4f}</b> (faltan <b>-{remaining_to_target:.4f}</b>)."
+    remaining = None if finished else run_health.seconds_remaining(
+        current_step, total_steps, float(pd.Series(secs[-50:]).median()) if secs else None
+    )
+    left = f" · quedan ~{run_health.format_duration(remaining)}" if remaining is not None else ""
+    with st.container(border=True):
+        top, side = st.columns([4, 1.4], vertical_alignment="center")
+        top.markdown(f"#### :{color}[{headline}]")
+        side.markdown(
+            f"<div style='text-align:right;opacity:.85'>Paso <b>{current_step:,}</b> / {total_steps:,}</div>",
+            unsafe_allow_html=True,
         )
-    elif convergence_pct < 45.0 or tail_loss > 0.115:
-        bench_color = "#ef4444"
-        bench_badge = "🔴 LEJOS DE LA META (Sub-entrenado)"
-        bench_msg = (
-            f"Te faltan <b>-{remaining_to_target:.4f}</b> puntos de caída en Loss para llegar al nivel "
-            f"histórico ({dynamic_target_tail:.4f}). "
-            f"Caída actual: <b>{-loss_drop:+.4f}</b> vs <b>-{_REF_DROP_TARGET:.4f}</b> en el promedio histórico."
-        )
-    elif convergence_pct < 80.0 and tail_loss > _REF_TAIL_BAND_HIGH:
-        bench_color = "#f59e0b"
-        bench_badge = "🟠 ACERCÁNDOSE AL PROMEDIO HISTÓRICO"
-        bench_msg = (
-            f"Vas al <b>{convergence_pct:.0f}%</b> de la convergencia histórica. "
-            f"Faltan <b>-{remaining_to_band:.4f}</b> para entrar en la banda óptima histórica "
-            f"(≤ {_REF_TAIL_BAND_HIGH:.4f}) y <b>-{remaining_to_target:.4f}</b> para el punto dulce ({dynamic_target_tail:.4f})."
-        )
-    elif tail_loss >= _REF_TAIL_BAND_LOW and convergence_pct <= 130.0:
-        bench_color = "#10b981"
-        bench_badge = "🟢 EN ZONA DE ÉXITO HISTÓRICA"
-        bench_msg = (
-            f"¡Objetivo alcanzado! Tu Loss media reciente (<b>{tail_loss:.4f}</b>) y caída acumulada "
-            f"(<b>{-loss_drop:+.4f}</b>) ya están dentro del rango exacto de las mejores corridas históricas "
-            f"(<b>{_REF_TAIL_BAND_LOW:.3f} – {_REF_TAIL_BAND_HIGH:.3f}</b>)."
-        )
-    else:
-        bench_color = "#c084fc"
-        bench_badge = "🟣 POR DEBAJO DEL PISO HISTÓRICO (Riesgo Overfitting)"
-        bench_msg = (
-            f"La Loss reciente (<b>{tail_loss:.4f}</b>) ya bajó más allá del piso histórico "
-            f"(<b>{_REF_TAIL_BAND_LOW:.4f}</b>). Evalúa el último checkpoint guardado antes de seguir."
-        )
+        st.progress(progress, text=f"{progress:.0%}{left}" + (f" · época {epoch}" if epoch else ""))
 
-    # Grad norm p50 check (usando los últimos 25 updates para reflejar el estado actual tras el warmup)
-    recent_gnorms = df["grad_norm"].astype(float).iloc[-min(25, len(df)):] if "grad_norm" in df.columns else pd.Series(dtype=float)
-    gnorm_p50 = float(recent_gnorms.median()) if not recent_gnorms.empty else 0.0
-    if gnorm_p50 > 0:
-        if current_step < 200 and gnorm_p50 < 0.012:
-            gnorm_status = f"⏳ Rampa Warmup ({gnorm_p50:.4f} -> {_REF_GNORM_P50:.4f})"
-            gnorm_color = "#38bdf8"
-        elif gnorm_p50 < 0.006:
-            gnorm_status = f"⚠️ Bajo ({gnorm_p50:.4f} vs {_REF_GNORM_P50:.4f})"
-            gnorm_color = "#f87171"
-        elif gnorm_p50 <= 0.030:
-            gnorm_status = f"✓ Óptimo ({gnorm_p50:.4f} ≈ histórico {_REF_GNORM_P50:.4f})"
-            gnorm_color = "#10b981"
+        st.markdown(_learning_sentence(learning, band, current_step))
+
+        for check in checks:
+            st.markdown(f"{_LEVEL_ICON[check.level]} **{check.label}** — {check.detail}")
+
+        if peers:
+            st.caption(
+                f"Comparado con {len(peers)} corrida(s) completada(s) previa(s) sobre este mismo dataset."
+            )
         else:
-            gnorm_status = f"⚡ Alto ({gnorm_p50:.4f} vs {_REF_GNORM_P50:.4f})"
-            gnorm_color = "#fbbf24"
-    else:
-        gnorm_status = "N/A"
-        gnorm_color = "#94a3b8"
+            st.caption("Sin corridas previas completadas sobre este dataset: no hay con qué comparar todavía.")
 
-    if len(df) >= 15:
-        window_size = min(max(4, len(df) // 4), 30)
-        old_loss = float(raw_losses.iloc[-window_size * 2:-window_size].mean())
-        new_loss = float(raw_losses.iloc[-window_size:].mean())
-        delta = new_loss - old_loss
-        if delta < -0.015:
-            trend_text = "Descendiendo (Convergencia rápida)"
-            trend_icon = "📉"
-            trend_color = "#10b981"
-        elif delta < -0.003:
-            trend_text = "Descenso suave y constante"
-            trend_icon = "📉"
-            trend_color = "#38bdf8"
-        elif abs(delta) <= 0.003:
-            trend_text = "Estable / Meseta óptima"
-            trend_icon = "📊"
-            trend_color = "#94a3b8"
-        else:
-            trend_text = "Ligera variación / Estabilización"
-            trend_icon = "📈"
-            trend_color = "#fbbf24"
-    else:
-        trend_text = "Calculando primeros pasos..."
-        trend_icon = "⏳"
-        trend_color = "#94a3b8"
+        first = max(save_every, int((total_steps * 0.60) // save_every * save_every))
+        last = int((total_steps * 0.85) // save_every * save_every)
+        if last >= first and not finished:
+            st.caption(
+                f":material/lightbulb: Checkpoints a comparar primero: pasos {first:,} a {last:,} "
+                "(regla general del 60–85 % del total, no una medición)."
+            )
 
-    if progress < 0.25 and effective_epochs < 18:
-        phase_color = "#ef4444"
-        phase_bg = "rgba(239, 68, 68, 0.12)"
-        phase_border = "rgba(239, 68, 68, 0.45)"
-        phase_icon = "🔴"
-        phase_title = "Fase 1: Inicial / Aprendiendo Estructura Base"
-        phase_desc = "El modelo está adaptando las capas a la composición e iluminación general. Los rasgos fisionómicos aún no están consolidados."
-        target_eval = f"Espera al menos hasta el paso {int(total_steps * 0.40):,} para las primeras pruebas."
-    elif progress < 0.60 and effective_epochs < 40:
-        phase_color = "#f97316"
-        phase_bg = "rgba(249, 115, 22, 0.12)"
-        phase_border = "rgba(249, 115, 22, 0.45)"
-        phase_icon = "🟠"
-        phase_title = "Fase 2: En Progreso / Consolidando Rasgos"
-        phase_desc = "La fisionomía, ojos y peinado comienzan a fijarse claramente. Buena respuesta preliminar al trigger word."
-        start_step = max(save_every, int((total_steps * 0.35) // save_every * save_every))
-        end_step = int((total_steps * 0.60) // save_every * save_every)
-        target_eval = f"Primeros checkpoints para evaluar: <b>step {start_step}</b> a <b>step {end_step}</b>."
-    elif progress < 0.85 and effective_epochs <= 65:
-        phase_color = "#10b981"
-        phase_bg = "rgba(16, 185, 129, 0.14)"
-        phase_border = "rgba(16, 185, 129, 0.50)"
-        phase_icon = "🟢"
-        phase_title = "Fase 3: Zona Óptima / Alta Fidelidad (Sweet Spot)"
-        phase_desc = "Punto ideal de transferencia de identidad. Rasgos nítidos, alta similitud con el personaje y máxima flexibilidad para animación en video."
-        start_step = int((total_steps * 0.60) // save_every * save_every)
-        end_step = int((total_steps * 0.85) // save_every * save_every)
-        target_eval = f"⭐ <b>Checkpoints clave recomendados:</b> step {start_step} a step {end_step}."
-    else:
-        phase_color = "#c084fc"
-        phase_bg = "rgba(168, 85, 247, 0.14)"
-        phase_border = "rgba(168, 85, 247, 0.50)"
-        phase_icon = "🟣"
-        phase_title = "Fase 4: Zona Crítica / Riesgo de Sobreajuste (Overfitting)"
-        phase_desc = "Los rasgos están muy fijados, pero existe riesgo de rigidez en expresiones o copia de fondos. Compara siempre con los checkpoints de la zona verde."
-        opt_step = int((total_steps * 0.70) // save_every * save_every)
-        target_eval = f"Si notas rigidez o artefactos, vuelve a los checkpoints de la zona verde (<b>step {opt_step}</b>)."
+    with st.expander("Detalle numérico"):
+        _render_numeric_detail(df, losses, grad_norms)
 
-    card_html = f"""
-    <div style="background: {phase_bg}; border: 1px solid {phase_border}; border-radius: 10px; padding: 12px 16px; margin-bottom: 14px;">
-        <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid rgba(255,255,255,0.08); padding-bottom: 8px; margin-bottom: 10px;">
-            <div style="display: flex; align-items: center; gap: 8px;">
-                <span style="font-size: {_FS_ICON};">{phase_icon}</span>
-                <span style="font-size: {_FS_TITLE}; font-weight: 700; color: {phase_color}; letter-spacing: 0.3px;">
-                    {phase_title}
-                </span>
-            </div>
-            <div style="font-size: {_FS_BODY}; font-weight: 600; color: #cbd5e1; background: rgba(0,0,0,0.3); padding: 3px 10px; border-radius: 6px;">
-                Paso {current_step:,} / {total_steps:,} ({progress * 100:.1f}%)
-            </div>
-        </div>
-        <div style="font-size: {_FS_BODY}; color: #e2e8f0; margin-bottom: 10px; line-height: 1.4;">
-            {phase_desc}
-        </div>
-        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; margin-bottom: 12px;">
-            <div style="background: rgba(0,0,0,0.25); padding: 6px 10px; border-radius: 6px;">
-                <span style="font-size: {_FS_LABEL}; color: #94a3b8; display: block; text-transform: uppercase; font-weight: 600;">🔄 Épocas Efectivas</span>
-                <span style="font-size: 0.90rem; font-weight: 700; color: #f8fafc;">{effective_epochs:.1f} pasadas / img <span style="font-size:{_FS_SUB}; color:#94a3b8;">({num_images} imgs)</span></span>
-            </div>
-            <div style="background: rgba(0,0,0,0.25); padding: 6px 10px; border-radius: 6px;">
-                <span style="font-size: {_FS_LABEL}; color: #94a3b8; display: block; text-transform: uppercase; font-weight: 600;">⚡ Loss Reciente (Tail vs Inicio)</span>
-                <span style="font-size: 0.90rem; font-weight: 700; color: #38bdf8;">{tail_loss:.4f} <span style="font-size:{_FS_SUB}; color:#94a3b8;">(inicio {head_loss:.4f} · avg {recent_loss:.4f})</span></span>
-            </div>
-            <div style="background: rgba(0,0,0,0.25); padding: 6px 10px; border-radius: 6px;">
-                <span style="font-size: {_FS_LABEL}; color: #94a3b8; display: block; text-transform: uppercase; font-weight: 600;">🎯 Meta histórica (mejores)</span>
-                <span style="font-size: 0.90rem; font-weight: 700; color: {bench_color};">{dynamic_target_tail:.4f} <span style="font-size:{_FS_SUB}; color:#cbd5e1;">(faltan -{remaining_to_target:.4f})</span></span>
-            </div>
-            <div style="background: rgba(0,0,0,0.25); padding: 6px 10px; border-radius: 6px;">
-                <span style="font-size: {_FS_LABEL}; color: #94a3b8; display: block; text-transform: uppercase; font-weight: 600;">📉 Caída Δ Loss / Grad Norm</span>
-                <span style="font-size: 0.84rem; font-weight: 700; color: {gnorm_color};">Δ {-loss_drop:+.4f} <span style="font-size:{_FS_SUB}; color:#cbd5e1;">(meta -{_REF_DROP_TARGET:.3f}) · {gnorm_status}</span></span>
-            </div>
-        </div>
-        <div style="background: rgba(0,0,0,0.32); border: 1px solid rgba(255,255,255,0.10); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                <span style="font-size: {_FS_BODY}; font-weight: 700; color: {bench_color}; letter-spacing: 0.2px;">
-                    {bench_badge}
-                </span>
-                <span style="font-size: {_FS_BODY}; font-weight: 700; color: #f8fafc;">
-                    Progreso hacia Loss histórica: {convergence_pct:.1f}%
-                </span>
-            </div>
-            <div style="width: 100%; height: 10px; background: rgba(255,255,255,0.08); border-radius: 999px; overflow: hidden; margin-bottom: 6px;">
-                <div style="width: {bar_fill_pct:.1f}%; height: 100%; background: linear-gradient(90deg, #ef4444 0%, #f59e0b 55%, #10b981 85%, #38bdf8 100%); border-radius: 999px;"></div>
-            </div>
-            <div style="font-size: {_FS_BODY}; color: #e2e8f0; line-height: 1.35;">
-                {bench_msg}
-            </div>
-        </div>
-        <div style="font-size: {_FS_BODY}; color: #cbd5e1; background: rgba(0,0,0,0.2); padding: 6px 10px; border-radius: 6px; border-left: 3px solid {phase_color};">
-            💡 <b>Recomendación:</b> {target_eval} · <span style="color:{trend_color};">{trend_icon} {trend_text}</span>
-        </div>
-    </div>
-    """
-    st.markdown(card_html, unsafe_allow_html=True)
+
+def _learning_sentence(
+    learning: run_health.Learning | None, band: run_health.PeerBand | None, current_step: int
+) -> str:
+    if learning is None:
+        return "Esperando los primeros pasos…"
+    loss = f"{learning.smoothed_loss:.3f}"
+    if learning.state == "warming_up":
+        text = f"**Aprendizaje:** recién empezando; el loss ronda {loss} pero aún varía mucho entre pasos."
+    elif learning.state == "falling":
+        text = f"**Aprendizaje:** el loss sigue bajando (ahora ~{loss})."
+    elif learning.state == "rising":
+        text = f"**Aprendizaje:** el loss lleva un rato subiendo (ahora ~{loss}); vigílalo."
+    elif learning.levelled_since is None or learning.levelled_since <= current_step * 0.1:
+        text = (
+            f"**Aprendizaje:** el loss apenas se ha movido desde el inicio (~{loss}): su variación es menor "
+            "que su propio ruido. Es lo habitual en un LoRA de personaje; el loss no mide el parecido."
+        )
+    else:
+        text = (
+            f"**Aprendizaje:** el loss se estabilizó desde el paso ~{learning.levelled_since:,} (~{loss}). "
+            "Que ya no baje no significa que el parecido no siga mejorando."
+        )
+    if band is not None and band.steps:
+        index = min(range(len(band.steps)), key=lambda i: abs(band.steps[i] - current_step))
+        low, mid, high = band.low[index], band.mid[index], band.high[index]
+        where = "dentro del rango" if low * 0.97 <= learning.smoothed_loss <= high * 1.03 else (
+            "por encima del rango" if learning.smoothed_loss > high else "por debajo del rango"
+        )
+        rango = f"{low:.3f}" if abs(high - low) < 0.0005 else f"{low:.3f}–{high:.3f}"
+        text += f" En este paso, tus corridas previas estaban en {rango}: esta va {where}."
+    return text
+
+
+def _render_numeric_detail(df: pd.DataFrame, losses: list[float], grad_norms: list[float]) -> None:
+    window = run_health.smoothing_window(len(losses))
+    head = sum(losses[:window]) / max(1, len(losses[:window]))
+    tail = sum(losses[-window:]) / max(1, len(losses[-window:]))
+    cols = st.columns(4)
+    cols[0].metric("Loss al inicio", f"{head:.4f}", help=f"Media de los primeros {window} updates.")
+    cols[1].metric("Loss reciente", f"{tail:.4f}", delta=f"{tail - head:+.4f}", delta_color="off",
+                   help=f"Media de los últimos {window} updates, y cuánto cambió desde el inicio.")
+    cols[2].metric("Picos", run_health.count_spikes(losses),
+                   help=f"Updates con loss mayor a {run_health.SPIKE_FACTOR:g}× la mediana del run.")
+    if grad_norms:
+        cols[3].metric("Gradiente (mediana)", f"{float(pd.Series(grad_norms[-25:]).median()):.4f}")
+    if "lr" in df.columns:
+        st.caption(f"Learning rate actual: {float(df['lr'].iloc[-1]):.2e}")
+
+
+def _render_loss_chart(
+    df: pd.DataFrame,
+    band: run_health.PeerBand | None,
+    save_every: int,
+) -> None:
+    """Smoothed loss over a faint raw trace, with the peers' range behind it."""
+    import altair as alt
+
+    steps = df["step"].astype(int).tolist()
+    losses = df["loss"].astype(float).tolist()
+    smooth = run_health.rolling_mean(losses, run_health.smoothing_window(len(losses)))
+    frame = pd.DataFrame({"step": steps, "raw": losses, "smooth": smooth})
+    x = alt.X("step:Q", title="Paso")
+    # Zoom the axis to the smoothed range: a few spikes to 0.6 would otherwise flatten the
+    # curve that is the whole point. Raw spikes just run off the top.
+    top = max(smooth) * 1.5
+    if band is not None:
+        top = max(top, max(band.high) * 1.2)
+    scale = alt.Scale(domain=[0, top], clamp=True)
+    layers = []
+    if band is not None:
+        band_frame = pd.DataFrame(
+            {"step": band.steps, "low": band.low, "high": band.high, "mid": band.mid}
+        )
+        layers.append(
+            alt.Chart(band_frame).mark_area(opacity=0.18, color="#94a3b8").encode(
+                x=x, y=alt.Y("low:Q", title="Loss", scale=scale), y2="high:Q"
+            )
+        )
+        layers.append(
+            alt.Chart(band_frame).mark_line(color="#94a3b8", strokeDash=[4, 4]).encode(x=x, y=alt.Y("mid:Q", scale=scale))
+        )
+    layers.append(alt.Chart(frame).mark_line(color="#38bdf8", opacity=0.18).encode(x=x, y=alt.Y("raw:Q", scale=scale)))
+    layers.append(alt.Chart(frame).mark_line(color="#38bdf8", strokeWidth=2.5).encode(x=x, y=alt.Y("smooth:Q", scale=scale)))
+    if save_every > 0:
+        marks = pd.DataFrame({"step": list(range(save_every, steps[-1] + 1, save_every))})
+        if not marks.empty:
+            layers.append(alt.Chart(marks).mark_rule(color="#f59e0b", opacity=0.35, strokeDash=[2, 3]).encode(x=x))
+    chart = alt.layer(*layers).properties(height=260)
+    st.altair_chart(chart, use_container_width=True)
+    note = "Línea gruesa: media de 50 updates · línea tenue: cada update · naranja: checkpoints"
+    if band is not None:
+        note += f" · banda gris: rango de {band.count} corrida(s) previa(s)"
+    st.caption(note)
+
+
+def _read_train_log(run: training_repo.TrainingRun) -> pd.DataFrame | None:
+    csv_path = training_service.training_log_csv_path(run)
+    if not csv_path.is_file():
+        return None
+    try:
+        df = pd.read_csv(csv_path)
+    except pd.errors.EmptyDataError:
+        return None
+    if df.empty or "step" not in df.columns or "loss" not in df.columns:
+        return None
+    return df
+
+
+def _last_update_line(df: pd.DataFrame, total_steps: int) -> str:
+    """The log's newest row as one line, in place of eight lines of console output."""
+    row = df.iloc[-1]
+    parts = [f"Paso {int(row['step']):,}" + (f"/{total_steps:,}" if total_steps else "")]
+    parts.append(f"loss {float(row['loss']):.4f}")
+    if "grad_norm" in df.columns:
+        parts.append(f"gnorm {float(row['grad_norm']):.3f}")
+    if "lr" in df.columns:
+        parts.append(f"lr {float(row['lr']):.2e}")
+    if "secs" in df.columns and float(row["secs"]) > 0:
+        parts.append(f"{float(row['secs']):.2f} s/it")
+    return "Último update · " + " · ".join(parts)
 
 
 def _render_run_body(run: training_repo.TrainingRun) -> None:
@@ -2119,24 +2122,27 @@ def _render_run_body(run: training_repo.TrainingRun) -> None:
     if run.status == "failed" and run.error_message:
         st.caption(f"⚠ {run.error_message}")
 
-    csv_path = training_service.training_log_csv_path(run)
-    if csv_path.is_file():
-        try:
-            df = pd.read_csv(csv_path)
-            if "step" in df.columns and "loss" in df.columns and not df.empty:
-                _render_likeness_health_card(run, df)
-                chart_df = pd.DataFrame(index=df["step"])
-                chart_df["loss_step"] = df["loss"].astype(float).values
-                chart_df["loss_tendencia_50"] = (
-                    df["loss"].astype(float).rolling(window=min(50, max(3, len(df) // 3)), min_periods=1).mean().values
-                )
-                chart_df[f"meta_historica_mejores ({_REF_TAIL_TARGET:.3f})"] = _REF_TAIL_TARGET
-                st.line_chart(chart_df)
-        except pd.errors.EmptyDataError:
-            pass
+    df = _read_train_log(run)
+    if df is not None:
+        peers = _peer_runs(run)
+        steps = df["step"].astype(int).tolist()
+        losses = df["loss"].astype(float).tolist()
+        learning = run_health.assess_learning(steps, losses)
+        band = run_health.peer_band(
+            steps,
+            [
+                curve
+                for peer in peers
+                if (curve := _load_peer_curve(str(training_service.training_log_csv_path(peer))))[0]
+            ],
+        )
+        _render_health_summary(run, df, peers, learning, band)
+        _render_loss_chart(df, band, int(run.config.get("save_every") or 0))
+        st.caption(_last_update_line(df, int(run.config.get("total_steps") or 0)))
 
     log_text = _tail_log(run.log_path)
-    st.code(log_text or "Waiting for output…", language=None, height=240)
+    with st.expander("Log completo", expanded=df is None):
+        st.code(log_text or "Waiting for output…", language=None, height=240)
 
     _render_generated_loras(run)
 
