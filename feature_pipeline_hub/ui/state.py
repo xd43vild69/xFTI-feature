@@ -12,6 +12,7 @@ import streamlit as st
 from PIL import Image
 
 from feature_pipeline.application import (
+    diversity_service,
     caption_service,
     dataset_service,
     image_service,
@@ -229,6 +230,24 @@ def image_loss_summary(lineage: training_metrics_service.TrainingLineage):
     opened, and the file is one row per image per step — small next to a long run's log.
     """
     return training_service.read_image_loss_summary(lineage.latest)
+
+
+def diversity_missing(samples: list[DatasetSample]) -> int:
+    """How many included images have no current embedding yet."""
+    with _db() as conn:
+        return len(diversity_service.missing_samples(conn, samples))
+
+
+def diversity_report(samples: list[DatasetSample]):
+    """Redundancy / coverage of the dataset from stored embeddings, or None."""
+    with _db() as conn:
+        return diversity_service.diversity_report(conn, samples)
+
+
+def embed_missing_images(samples: list[DatasetSample]):
+    """Embed what is missing, yielding progress. Holds its own connection for the batch."""
+    with _db() as conn:
+        yield from diversity_service.embed_samples(conn, samples)
 
 
 def image_loss_context(lineage: training_metrics_service.TrainingLineage, name: str):

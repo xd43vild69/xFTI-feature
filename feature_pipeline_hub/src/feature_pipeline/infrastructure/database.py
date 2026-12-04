@@ -72,6 +72,18 @@ CREATE TABLE IF NOT EXISTS caption_history (
 
 CREATE INDEX IF NOT EXISTS idx_caption_history_sample ON caption_history(sample_id);
 
+-- The vision tower's reading of each image (workers/image_embed_worker.py), kept so the
+-- diversity report does not re-run the model on every visit. `content_key` stamps the
+-- pixels it was computed from: a rotated or normalised image gets a new one, which is how
+-- a stale vector is told from a current one without comparing files.
+CREATE TABLE IF NOT EXISTS sample_embeddings (
+    sample_id TEXT PRIMARY KEY REFERENCES samples(sample_id) ON DELETE CASCADE,
+    model_tag TEXT NOT NULL,
+    content_key TEXT NOT NULL,
+    vector BLOB NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS dataset_versions (
     version_id TEXT PRIMARY KEY,
     concept_id TEXT NOT NULL REFERENCES concepts(concept_id),

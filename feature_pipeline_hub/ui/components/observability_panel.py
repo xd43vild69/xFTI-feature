@@ -22,7 +22,8 @@ from components import recaption_panel, train_panel
 from feature_pipeline.application import image_loss_service
 from feature_pipeline.domain import cost
 from feature_pipeline.domain.image_loss import stuck_names
-from feature_pipeline.infrastructure import recaption_runner
+from feature_pipeline.domain import image_diversity
+from feature_pipeline.infrastructure import image_embed_runner, recaption_runner
 
 # Diffusion loss is dominated by the noise level sampled at each step, not by how
 # good the adapter is, so it says whether a run converged on its own objective and
@@ -282,6 +283,8 @@ def _render_training_detail(lineage, active_images: int) -> None:
 
     with images:
         _render_image_loss(lineage)
+        st.divider()
+        _render_image_diversity()
 
     with dataset:
         cols = st.columns(4)
@@ -405,6 +408,129 @@ def _render_image_loss_actions(run, lineage, located, stuck: list[str]) -> None:
                 run.run_id, image_loss_service.tiers_for(located, matched, "bad")
             )
             st.toast(f"{n} image(s) marked 'bad' on the branch form.")
+
+
+SHOWN_GROUPS = 12
+SHOWN_UNIQUE = 12
+
+
+def _render_image_diversity() -> None:
+    """What each image adds that the others do not: near-twins, and the only-of-their-kind.
+
+    Read from the vision tower's embedding of every image, compared inside the dataset.
+    It is independent of any training: it says nothing about how hard an image was to
+    learn (that is the loss ranking above), only how replaceable it is. The two answer
+    different questions — a "hard" image that is also "unique" is the one to protect.
+    """
+    st.subheader("What each image adds")
+    st.caption(
+        "Compares the images with each other, not with a training. **Similar shots** are images "
+        "that show the same kind of shot: the model sees that look once per image, every epoch, "
+        "so a big group over-weights it. **Unique** images are the ones whose closest match is "
+        "far away — the only ones with their angle or setting. It points at where to look; it "
+        "never says an image is bad."
+    )
+
+    run = state.active_run()
+    if run is None:
+        st.info("Select a dataset to analyse.")
+        return
+    samples = run.concept.samples
+    included = [s for s in samples if not s.is_excluded]
+    if len(included) < image_diversity.MIN_IMAGES:
+        st.caption(f"Needs at least {image_diversity.MIN_IMAGES} non-excluded images; this dataset has {len(included)}.")
+        return
+
+    missing = state.diversity_missing(samples)
+    if missing:
+        _render_embed_button(run, samples, missing, len(included))
+
+    report = state.diversity_report(samples)
+    if report is None:
+        return
+
+    by_path = {s.sample_id: s for s in samples}
+    in_groups = sum(len(group) for group in report.groups)
+    unique = [i for i in report.images if i.verdict == "unique"]
+    cols = st.columns(4)
+    cols[0].metric("Images compared", f"{len(report.images):,}")
+    cols[1].metric("Similar-shot groups", f"{len(report.groups):,}",
+                   help=f"Images whose closest match is at least {image_diversity.GROUP_THRESHOLD:g} similar "
+                        "(after removing what every photo of the set shares), chained together.")
+    cols[2].metric("Images in a group", f"{in_groups:,}")
+    cols[3].metric("Unique", f"{len(unique):,}",
+                   help="Among the images whose closest match is farthest away in this dataset (the bottom "
+                        f"{image_diversity.EDGE_QUANTILE:.0%}), and no more than "
+                        f"{image_diversity.UNIQUE_CEILING:g} similar to it.")
+    if missing:
+        st.caption(f"{missing} image(s) have no analysis yet and are left out of these numbers.")
+
+    groups_tab, unique_tab = st.tabs([f"Similar shots ({len(report.groups)})", f"Unique ({len(unique)})"])
+    with groups_tab:
+        if not report.groups:
+            st.success("No group of similar shots: every image has a distinct neighbour.")
+        else:
+            st.caption(
+                "Each group is one look the model sees many times per epoch. Keep the best of the "
+                "group, or caption its members so they differ in what is shown. Excluding is "
+                "done in Curate — nothing is changed here."
+            )
+        for number, group in enumerate(report.groups[:SHOWN_GROUPS], start=1):
+            with st.container(border=True):
+                st.markdown(f"**Group {number}** · {len(group)} images")
+                columns = st.columns(min(len(group), 6))
+                for column, sample_id in zip(columns, group[:6]):
+                    sample = by_path.get(sample_id)
+                    if sample is None:
+                        continue
+                    with column:
+                        state.render_thumbnail(sample.image_path, width=150)
+                        item = report.by_id()[sample_id]
+                        column.caption(f"{Path(sample.image_path).name} · {item.nearest_similarity:.2f}")
+    with unique_tab:
+        if not unique:
+            st.caption("No image stands clearly apart from the rest.")
+        else:
+            st.caption("The only images showing their kind of shot. Dropping one would narrow what the LoRA can be asked for.")
+        ranked = sorted(unique, key=lambda i: i.nearest_similarity)[:SHOWN_UNIQUE]
+        columns = st.columns(6)
+        for index, item in enumerate(ranked):
+            sample = by_path.get(item.sample_id)
+            if sample is None:
+                continue
+            with columns[index % 6]:
+                state.render_thumbnail(sample.image_path, width=150)
+                st.caption(f"{Path(sample.image_path).name} · {item.nearest_similarity:.2f}")
+
+
+def _render_embed_button(run, samples, missing: int, total: int) -> None:
+    try:
+        image_embed_runner.check_available()
+    except image_embed_runner.EmbeddingUnavailable as exc:
+        st.caption(f":material/info: {exc}")
+        return
+    busy = state.is_training_active()
+    if busy:
+        st.caption(":material/info: GPU busy training — the analysis is paused until it finishes.")
+    label = f"Analyse {missing} image(s)" if missing < total else f"Analyse {total} images"
+    if not st.button(label, icon=":material/hub:", disabled=busy, key=f"diversity_run_{run.run_id}",
+                     help="Loads Qwen3-VL's vision tower once (a few seconds) and reads each image. "
+                          "Results are kept: only new or edited images are read again."):
+        return
+    done = failed = 0
+    bar = st.progress(0.0, text="Loading Qwen3-VL…")
+    for event in state.embed_missing_images(samples):
+        if event.kind == "embedded":
+            done += 1
+            bar.progress(done / missing, text=f"{done}/{missing} analysed")
+        elif event.kind == "error":
+            failed += 1
+        elif event.kind == "failed":
+            st.error(event.message)
+            return
+    if failed:
+        st.warning(f"{failed} image(s) could not be read and were skipped.")
+    st.rerun()
 
 
 def _render_image_loss(lineage) -> None:
