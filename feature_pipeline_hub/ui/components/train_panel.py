@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 from pydantic import ValidationError
 
 import state
@@ -1845,10 +1846,34 @@ def _render_monitor(
 
     # Only a live run needs the 5s refresh; polling a finished run would re-read a log
     # and a CSV that cannot change again.
+    _announce_finished()
     if selected.status == "running":
         _render_live_run(selected.training_run_id)
     else:
         _render_run_body(selected)
+
+
+_FINISHED_NOTICE_KEY = "train_finished_notice"
+
+
+def _announce_finished() -> None:
+    """Toast and tab title for a run that ended while this page was open — once."""
+    notice = st.session_state.pop(_FINISHED_NOTICE_KEY, None)
+    if not notice:
+        return
+    _, status = notice
+    done = status == "completed"
+    message = (
+        "Entrenamiento terminado. Prueba los checkpoints y registra tu veredicto."
+        if done
+        else f"El entrenamiento terminó con estado «{status}». Revisa el log."
+    )
+    st.toast(message, icon=":material/check_circle:" if done else ":material/error:")
+    # The tab title is what a background tab can still show; the toast is for this one.
+    title = "✅ Entrenamiento terminado" if done else "⚠️ Entrenamiento falló"
+    components.html(
+        f"<script>window.parent.document.title = {json.dumps(title)};</script>", height=0
+    )
 
 
 @st.fragment(run_every="5s")
@@ -1864,6 +1889,11 @@ def _render_live_run(training_run_id: str) -> None:
             run = training_repo.get_training_run(conn, training_run_id)
             if run is None:
                 return
+            # The fragment has just seen the run end: tell the operator, and rerun the whole
+            # page so the monitor swaps to the finished-run view (with the verdict form open)
+            # instead of waiting for the next manual interaction.
+            st.session_state[_FINISHED_NOTICE_KEY] = (run.training_run_id, run.status)
+            st.rerun()
 
     _render_run_body(run)
 

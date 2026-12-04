@@ -188,6 +188,7 @@ Connections are **opened per operation, never cached**, because Streamlit reruns
 | `FTI_DB_PATH` | SQLite metadata DB | `feature_pipeline_hub/data/feature_pipeline.db` |
 | `FTI_DATA_DIR` | Base dir for raw dataset uploads | `feature_pipeline_hub/data` |
 | `FTI_RUN_ID` | Set by the launcher (not the user) so a worker's telemetry events carry its own run id | — |
+| `FTI_NOTIFY_URL` | Opt-in: the training worker POSTs a plain-text outcome (ntfy-compatible, `Title` header) here when a train run finishes or fails — the only way to hear about it with the browser closed. Sends outcome, duration and run id, nothing about the dataset | unset (off) |
 
 ### UI conventions worth knowing before touching `ui/`
 
