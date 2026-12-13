@@ -18,12 +18,12 @@ DEFAULTS: dict[str, Any] = {
     "model_id": "./LTX23-NF4",
     "cache_dir": "./cached_data_ltx23",
     "output_dir": "./ltx23_lora_output",
-    "total_steps": 3200,
+    "total_steps": 2400,
     "batch_size": 1,
     "grad_accum_steps": 4,
-    "lr": 1.5e-4,
+    "lr": 1e-4,
     "min_lr_ratio": 0.05,
-    "warmup_steps": 150,
+    "warmup_steps": 100,
     "lora_rank": 32,
     "lora_alpha": 32,
     "weight_decay": 0.001,
@@ -33,7 +33,7 @@ DEFAULTS: dict[str, Any] = {
     "frame_rate": 24.0,
     "project_name": "",
     "trigger_word": "",
-    "max_text_tokens": 256,
+    "max_text_tokens": 384,
     "lora_only_attn": True,
     "cast_frozen_bf16": True,
     "use_audio_loss": False,
@@ -59,12 +59,12 @@ DEFAULTS: dict[str, Any] = {
     "low_vram_12gb": True,
     "activation_offload": True,
     "loss_chunk_elements": 2000000,
-    "timestep_sampling": "logit_normal",
+    "timestep_sampling": "shifted_logit_normal",  # official ltx-trainer default; mean follows token count
     "timestep_shift": 1.0,
     "use_loss_weighting": False,
     "caption_dropout_prob": 0.05,
-    "conditioning_mode": "i2v",  # t2v | i2v
-    "lr_schedule": "constant_with_warmup",  # constant_with_warmup | cosine
+    "conditioning_mode": "t2v",  # t2v | i2v (single images skip i2v either way)
+    "lr_schedule": "cosine",  # constant_with_warmup | cosine
     "cond_noise_prob": 0.15,
     "cond_noise_scale": 0.03,
     "use_ema": True,
@@ -74,9 +74,9 @@ DEFAULTS: dict[str, Any] = {
 CHOICES: dict[str, tuple[tuple[str, ...], str]] = {
     "preview_mode": (("gen", "recon", "onestep"), "gen"),
     "preview_caption_mode": (("first", "random", "custom"), "first"),
-    "timestep_sampling": (("logit_normal", "uniform"), "logit_normal"),
-    "conditioning_mode": (("t2v", "i2v"), "i2v"),
-    "lr_schedule": (("constant_with_warmup", "cosine"), "constant_with_warmup"),
+    "timestep_sampling": (("shifted_logit_normal", "logit_normal", "uniform"), "shifted_logit_normal"),
+    "conditioning_mode": (("t2v", "i2v"), "t2v"),
+    "lr_schedule": (("constant_with_warmup", "cosine"), "cosine"),
 }
 
 Logger = Callable[[str], None]

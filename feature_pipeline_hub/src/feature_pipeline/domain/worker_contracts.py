@@ -114,12 +114,12 @@ class LTX23TrainSettings(_StrictSettings):
     grad_accum_steps: int = Field(default=4, gt=0)
     save_every: int = Field(default=200, gt=0)
     seed: int = Field(default=314159, ge=0)
-    warmup_steps: int = Field(default=150, ge=0)
+    warmup_steps: int = Field(default=100, ge=0)
     min_lr_ratio: float = Field(default=0.05, ge=0.0, le=1.0)
     weight_decay: float = Field(default=0.001, ge=0.0)
     max_grad_norm: float = Field(default=1.0, gt=0.0)
     frame_rate: float = 24.0
-    max_text_tokens: int = 256
+    max_text_tokens: int = 384
     lora_only_attn: bool = True
     cast_frozen_bf16: bool = True
     use_audio_loss: bool = False
@@ -132,12 +132,12 @@ class LTX23TrainSettings(_StrictSettings):
     preview_cfg: float = 3.0
     preview_mode: Literal["gen", "recon", "onestep"] = "gen"
     preview_vae_fp32: bool = True
-    timestep_sampling: Literal["logit_normal", "uniform"] = "logit_normal"
+    timestep_sampling: Literal["shifted_logit_normal", "logit_normal", "uniform"] = "shifted_logit_normal"
     timestep_shift: float = Field(default=1.0, gt=0.0)
     use_loss_weighting: bool = False
     caption_dropout_prob: float = Field(default=0.05, ge=0.0, le=1.0)
-    conditioning_mode: Literal["t2v", "i2v"] = "i2v"
-    lr_schedule: Literal["constant_with_warmup", "cosine"] = "constant_with_warmup"
+    conditioning_mode: Literal["t2v", "i2v"] = "t2v"
+    lr_schedule: Literal["constant_with_warmup", "cosine"] = "cosine"
     cond_noise_prob: float = Field(default=0.15, ge=0.0, le=1.0)
     cond_noise_scale: float = Field(default=0.03, ge=0.0)
     use_ema: bool = True

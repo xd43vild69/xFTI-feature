@@ -1103,8 +1103,8 @@ def _render_new_run_form(
                     help="Pasos iniciales de calentamiento del LR.",
                 )
                 _sched_options = ["constant_with_warmup", "cosine"]
-                _curr_sched = config.get("lr_schedule", "constant_with_warmup")
-                _sched_idx = _sched_options.index(_curr_sched) if _curr_sched in _sched_options else 0
+                _curr_sched = config.get("lr_schedule", "cosine")
+                _sched_idx = _sched_options.index(_curr_sched) if _curr_sched in _sched_options else 1
                 st.selectbox(
                     "LR Schedule", options=_sched_options,
                     index=_sched_idx, key=_field_key(run.run_id, "lr_schedule", target_model),
@@ -1159,30 +1159,20 @@ def _render_new_run_form(
 
             st.markdown("##### Identity & Stability")
             with st.container(horizontal=True):
-                _ts_options = ["logit_normal", "uniform"]
-                _curr_ts = config.get("timestep_sampling", "logit_normal")
+                _ts_options = ["shifted_logit_normal", "logit_normal", "uniform"]
+                _curr_ts = config.get("timestep_sampling", "shifted_logit_normal")
                 _ts_idx = _ts_options.index(_curr_ts) if _curr_ts in _ts_options else 0
                 st.selectbox(
                     "Timestep Sampling", options=_ts_options,
                     index=_ts_idx, key=_field_key(run.run_id, "timestep_sampling", target_model),
                     on_change=_sync_fields_to_json, args=(run.run_id, target_model),
-                    help="Logit-Normal es recomendado para aprender rostros/identidad en niveles de difusión medios.",
-                )
-                _cond_options = ["t2v", "i2v"]
-                _curr_cond = config.get("conditioning_mode", "i2v")
-                _cond_idx = _cond_options.index(_curr_cond) if _curr_cond in _cond_options else 1
-                st.selectbox(
-                    "Conditioning Mode", options=_cond_options,
-                    index=_cond_idx, key=_field_key(run.run_id, "conditioning_mode", target_model),
-                    format_func=lambda x: "I2V (Image-to-Video First Frame)" if x == "i2v" else "T2V (Text-to-Video)",
-                    on_change=_sync_fields_to_json, args=(run.run_id, target_model),
-                    help="I2V condiciona en el primer fotograma con máscara de pérdida; T2V entrena generación desde texto puro.",
+                    help="Shifted Logit-Normal es el muestreo oficial de LTX: la media sube con el nº de tokens del video (más ruido en clips grandes). Logit-Normal centra sigma en 0.5.",
                 )
                 st.number_input(
                     "Timestep Shift", min_value=1.0, max_value=10.0, step=0.5, format="%.1f",
                     value=float(config.get("timestep_shift", 1.0)), key=_field_key(run.run_id, "timestep_shift", target_model),
                     on_change=_sync_fields_to_json, args=(run.run_id, target_model),
-                    help="Desplaza la distribución de ruido hacia niveles intermedios (1.0 = neutral/estándar).",
+                    help="Shift de flow-matching sobre sigma; solo aplica a Logit-Normal/Uniform (Shifted Logit-Normal lo ignora). 1.0 = neutral.",
                 )
                 st.number_input(
                     "Caption Dropout", min_value=0.0, max_value=1.0, step=0.05, format="%.2f",

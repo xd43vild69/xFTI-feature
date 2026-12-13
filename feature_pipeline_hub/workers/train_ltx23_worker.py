@@ -226,7 +226,8 @@ def main() -> None:
                 B,
                 device="cuda",
                 mode=cfg.timestep_sampling,
-                shift=getattr(cfg, "timestep_shift", 3.0),
+                shift=cfg.timestep_shift,
+                seq_len=video_seq_len,
             )
             noise_video = torch.randn_like(video_tokens)
             noise_audio = torch.randn_like(audio_tokens)
@@ -258,6 +259,11 @@ def main() -> None:
             target_audio = (noise_audio - audio_tokens) if cfg.use_audio_loss else None
 
             timestep = make_video_timestep(sigma, video_seq_len, device="cuda", dtype=torch.bfloat16, multiplier=timestep_mult)
+            if loss_mask is not None:
+                # Conditioned (clean) tokens carry timestep 0, as in Lightricks' ltx-trainer
+                # (`timesteps = (1 - mask) * timesteps`); otherwise the model sees a clean frame
+                # labelled as noisy.
+                timestep[:, :s_frame] = 0
             audio_timestep = (sigma * timestep_mult).to(torch.bfloat16)
 
             forward_kwargs = {

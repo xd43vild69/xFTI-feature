@@ -4,8 +4,12 @@ Imports torch: runs in the training_runtime environment.
 """
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
+
+from ltx23 import timesteps
 
 
 def align_video_latent_to_patch(latent: torch.Tensor, patch_size: int = 1, patch_size_t: int = 1) -> torch.Tensor:
@@ -165,9 +169,26 @@ def sample_continuous_sigma(
     mean: float = 0.0,
     std: float = 1.0,
     shift: float = 1.0,
+    seq_len: int | None = None,
 ) -> torch.Tensor:
-    """Sample continuous sigma with logit-normal or uniform distribution and optional flow shift."""
+    """Sample continuous sigma with logit-normal or uniform distribution and optional flow shift.
+
+    `shifted_logit_normal` is the official ltx-trainer sampler and needs `seq_len` (video tokens).
+    """
     mode = str(mode or "logit_normal").strip().lower()
+    if mode == "shifted_logit_normal":
+        if seq_len is None:
+            raise ValueError("shifted_logit_normal needs seq_len (number of video tokens)")
+        mu = timesteps.shifted_logit_normal_mu(seq_len)
+        raw = torch.sigmoid(torch.randn(batch_size, device=device, dtype=torch.float32) * float(std) + mu)
+        lo = 1.0 / (1.0 + math.exp(-(mu + timesteps.NORMAL_005_PERCENTILE * float(std))))
+        hi = 1.0 / (1.0 + math.exp(-(mu + timesteps.NORMAL_999_PERCENTILE * float(std))))
+        stretched = (raw - lo) / (hi - lo)
+        eps = timesteps.EPS
+        stretched = torch.where(stretched >= eps, stretched, 2 * eps - stretched).clamp(0.0, 1.0)
+        uniform = (1 - eps) * torch.rand(batch_size, device=device, dtype=torch.float32) + eps
+        pick_uniform = torch.rand(batch_size, device=device, dtype=torch.float32) <= timesteps.UNIFORM_PROB
+        return torch.where(pick_uniform, uniform, stretched).clamp(1e-4, 1.0 - 1e-4)
     if mode == "logit_normal":
         u = torch.randn(batch_size, device=device, dtype=torch.float32) * float(std) + float(mean)
         sigma = torch.sigmoid(u)
