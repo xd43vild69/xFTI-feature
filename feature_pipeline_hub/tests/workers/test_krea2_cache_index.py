@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "workers"))
 
 from krea2.cache_index import (  # noqa: E402
     choose_holdout, entry_names, find_orphans, format_orphan_warning, has_entries,
-    read_manifest,
+    read_manifest, read_resolution,
 )
 
 
@@ -166,3 +166,25 @@ def test_holdout_leaves_training_images_behind() -> None:
 def test_holdout_is_a_subset_of_the_input() -> None:
     names = [f"img_{i:03d}" for i in range(20)]
     assert set(choose_holdout(names, 0.3)) <= set(names)
+
+
+def _write_manifest(directory, **config):
+    import json
+
+    (directory / "cache_manifest.json").write_text(json.dumps({"config": config, "entries": {}}))
+
+
+@pytest.mark.parametrize(("area", "side"), [(1024 * 1024, 1024), (768 * 768, 768), (512 * 512, 512)])
+def test_read_resolution_is_the_side_of_the_area(tmp_path, area, side):
+    _write_manifest(tmp_path, target_area=area)
+    assert read_resolution(str(tmp_path)) == side
+
+
+def test_read_resolution_is_none_when_it_cannot_be_told(tmp_path):
+    assert read_resolution(str(tmp_path)) is None  # no manifest
+    _write_manifest(tmp_path, multiple=16)  # an older manifest without the key
+    assert read_resolution(str(tmp_path)) is None
+    _write_manifest(tmp_path, target_area=-5)
+    assert read_resolution(str(tmp_path)) is None
+    (tmp_path / "cache_manifest.json").write_text("{not json")
+    assert read_resolution(str(tmp_path)) is None

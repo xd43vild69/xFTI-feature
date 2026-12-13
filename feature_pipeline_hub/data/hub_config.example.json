@@ -5,5 +5,7 @@
   "training_runtime_dir": "/path/to/custom/training_runtime",
   "training_python_path": "/path/to/custom/venv/bin/python",
   "hf_token": "hf_your_hugging_face_token_here",
-  "custom_options": {}
+  "custom_options": {},
+  "smb_local_root": null,
+  "smb_url": null
 }

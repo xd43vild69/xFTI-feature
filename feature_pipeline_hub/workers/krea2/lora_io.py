@@ -15,6 +15,8 @@ import torch
 from peft import set_peft_model_state_dict
 from safetensors.torch import load, save_file
 
+from krea2 import cache_index
+from krea2.checkpoints import align_to_compiled
 from krea2.config import TrainConfig
 
 Logger = Callable[[str], None]
@@ -57,6 +59,9 @@ def load_lora_weights(model: torch.nn.Module, blob: bytes, src: str,
         k.replace("._orig_mod.", ".").replace("_orig_mod.", ""): v
         for k, v in raw_state.items()
     }
+    # The model's blocks are compiled by now, so its names carry `_orig_mod` and the
+    # unwrapped keys above would match none of them.
+    cleaned_state = align_to_compiled(cleaned_state, model.state_dict().keys())
     result = set_peft_model_state_dict(model, cleaned_state)
     unexpected = list(getattr(result, "unexpected_keys", []) or [])
     if unexpected:
@@ -105,6 +110,14 @@ def build_metadata(cfg: TrainConfig, step: int | None = None, epoch: int | None 
     })
     if num_images is not None:
         meta["ss_num_train_images"] = str(num_images)
+    # What the latents were encoded at. `ss_resolution` is the key kohya-style readers (and
+    # ComfyUI's metadata panel) already look for; `fti_train_resolution` is the bare number,
+    # for anything that wants to filter on it without parsing a tuple. Left out when the
+    # cache has no manifest to say, rather than guessed.
+    resolution = cache_index.read_resolution(cfg.cache_dir)
+    if resolution is not None:
+        meta["ss_resolution"] = f"({resolution}, {resolution})"
+        meta["fti_train_resolution"] = str(resolution)
     # The fake `1_<trigger>` entry is what makes the activation word visible in
     # ComfyUI's and A1111's metadata panels.
     if cfg.trigger_word:

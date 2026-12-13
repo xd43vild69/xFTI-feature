@@ -129,6 +129,25 @@ def render() -> None:
         else:
             st.warning(f"⚠️ No se encontró intérprete en `{python_active}`.")
 
+    st.markdown("#### 🌐 Acceso por red (Samba)")
+    col_smb1, col_smb2 = st.columns(2)
+    with col_smb1:
+        smb_root_input = st.text_input(
+            "Carpeta local compartida",
+            value=settings.smb_local_root or "",
+            placeholder="/home/usuario/lab",
+            help="Carpeta de esta máquina que expone el share. Las rutas bajo ella se muestran con la dirección de red.",
+            key="settings_smb_root_input",
+        )
+    with col_smb2:
+        smb_url_input = st.text_input(
+            "Dirección del share",
+            value=settings.smb_url or "",
+            placeholder="smb://192.168.1.10/lab",
+            help="Cómo se ve esa carpeta desde tu otro equipo. Vacío = se muestra la ruta local.",
+            key="settings_smb_url_input",
+        )
+
     st.divider()
 
     # 4. Hugging Face Token Section
@@ -155,6 +174,9 @@ def render() -> None:
                 training_runtime_dir=rt_input.strip() or None,
                 training_python_path=py_input.strip() or None,
                 hf_token=token_input.strip() or None,
+                smb_local_root=smb_root_input.strip() or None,
+                smb_url=smb_url_input.strip() or None,
+                custom_options=settings.custom_options,
             )
             save_app_settings(new_settings)
 

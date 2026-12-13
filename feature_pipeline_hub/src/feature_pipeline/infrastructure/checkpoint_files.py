@@ -68,6 +68,9 @@ class CheckpointFileInfo:
     num_images: int | None
     epoch: int
     is_final: bool
+    # Side in pixels the latents were encoded at (768, 1024…), from the file's own
+    # `fti_train_resolution`. None for a file written before the trainer recorded it.
+    resolution: int | None = None
 
 
 def list_checkpoint_files(output_dir: Path) -> list[CheckpointFileInfo]:
@@ -115,6 +118,7 @@ def list_checkpoint_files(output_dir: Path) -> list[CheckpointFileInfo]:
                 num_images=_int_or_none(metadata.get("ss_num_train_images")),
                 epoch=_epoch_from(metadata),
                 is_final=final,
+                resolution=_int_or_none(metadata.get("fti_train_resolution")),
             )
         )
 

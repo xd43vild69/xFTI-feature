@@ -24,11 +24,13 @@ from feature_pipeline.infrastructure.checkpoint_files import (
 
 
 def write_checkpoint(path: Path, *, step: int | None = None, epoch: int = 0,
-                     images: str | None = "21") -> Path:
+                     images: str | None = "21", resolution: str | None = None) -> Path:
     """A file shaped like a real safetensors export, without the tensors."""
     metadata: dict[str, str] = {"modelspec.architecture": "krea2/lora"}
     if images is not None:
         metadata["ss_num_train_images"] = images
+    if resolution is not None:
+        metadata["fti_train_resolution"] = resolution
     if step is not None:
         metadata["training_info"] = json.dumps({"step": step, "epoch": epoch})
 
@@ -482,3 +484,12 @@ def test_warm_start_step_is_none_for_an_unreadable_marker(tmp_path):
     (destination / "warm_start.json").write_text("not json")
 
     assert warm_start_step(destination) is None
+
+
+def test_the_training_resolution_is_read_from_the_header_when_present(tmp_path):
+    write_checkpoint(tmp_path / "x_step_300.safetensors", step=300, resolution="768")
+    write_checkpoint(tmp_path / "x_step_600.safetensors", step=600)  # an older export
+
+    by_step = {info.step: info.resolution for info in list_checkpoint_files(tmp_path)}
+
+    assert by_step == {300: 768, 600: None}

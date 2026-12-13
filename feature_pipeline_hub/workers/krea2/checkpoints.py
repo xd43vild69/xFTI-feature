@@ -9,9 +9,45 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Callable
+from typing import Callable, Iterable, TypeVar
 
 Logger = Callable[[str], None]
+
+_V = TypeVar("_V")
+_COMPILED = "_orig_mod"
+
+
+def compiled_prefixes(model_names: Iterable[str]) -> set[str]:
+    """Module paths that `torch.compile` wrapped, read off a model's parameter names.
+
+    Compiling a block turns `blocks.0.attn.w` into `blocks.0._orig_mod.attn.w`; the prefix
+    returned for it is `blocks.0`.
+    """
+    marker = f".{_COMPILED}."
+    return {name.split(marker, 1)[0] for name in model_names if marker in name}
+
+
+def align_to_compiled(state: dict[str, _V], model_names: Iterable[str]) -> dict[str, _V]:
+    """Rename a checkpoint's keys to the names a compiled model actually has.
+
+    Checkpoints are written without the compile wrapper (see `lora_io.export_lora` and
+    PEFT's own save), but the trainer restores *after* compiling its blocks, so the
+    model's names carry `_orig_mod` and PEFT's non-strict loader matches none of them.
+    Keys already carrying the wrapper, or outside any compiled module, pass unchanged.
+    """
+    prefixes = compiled_prefixes(model_names)
+    if not prefixes:
+        return dict(state)
+    marker = f".{_COMPILED}."
+    renamed: dict[str, _V] = {}
+    for key, value in state.items():
+        if marker not in key:
+            for prefix in prefixes:
+                if key.startswith(prefix + "."):
+                    key = f"{prefix}.{_COMPILED}.{key[len(prefix) + 1:]}"
+                    break
+        renamed[key] = value
+    return renamed
 
 
 def atomic_write(path: str, writer: Callable[[str], None]) -> None:

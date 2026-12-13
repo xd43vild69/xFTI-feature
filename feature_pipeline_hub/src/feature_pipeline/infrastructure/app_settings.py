@@ -25,6 +25,12 @@ class AppSettings:
     training_runtime_dir: str | None = None
     training_python_path: str | None = None
     hf_token: str | None = None
+    # How a path on this machine is reached from another one over the network, for
+    # showing the user a path they can actually open. `smb_local_root` is the folder
+    # the share exposes (e.g. /home/me/lab) and `smb_url` is where it appears
+    # (e.g. smb://192.168.1.10/lab). Both must be set for the rewrite to apply.
+    smb_local_root: str | None = None
+    smb_url: str | None = None
     custom_options: dict[str, str] = field(default_factory=dict)
 
 
@@ -50,6 +56,8 @@ def load_app_settings() -> AppSettings:
             training_runtime_dir=data.get("training_runtime_dir"),
             training_python_path=data.get("training_python_path"),
             hf_token=data.get("hf_token"),
+            smb_local_root=data.get("smb_local_root"),
+            smb_url=data.get("smb_url"),
             custom_options=data.get("custom_options", {}),
         )
     except Exception:
@@ -171,3 +179,25 @@ def resolve_training_python_path() -> Path:
 
     rt_dir = resolve_training_runtime_dir()
     return rt_dir / "venv" / "bin" / "python"
+
+
+def display_path(path: str | Path) -> str:
+    """`path` as the user should be shown it: the network address if one is configured.
+
+    The training runs live on the machine running the app, but the person reading the
+    screen may open them from another machine over a share. When `smb_local_root` and
+    `smb_url` are set (in the settings, or FTI_SMB_LOCAL_ROOT / FTI_SMB_URL) a path
+    under that root is shown under the share's URL instead; any other path, and every
+    path when nothing is configured, comes back unchanged.
+    """
+    settings = load_app_settings()
+    root = (settings.smb_local_root or os.environ.get("FTI_SMB_LOCAL_ROOT") or "").strip().rstrip("/")
+    url = (settings.smb_url or os.environ.get("FTI_SMB_URL") or "").strip().rstrip("/")
+    text = str(path)
+    if not root or not url:
+        return text
+    if text == root:
+        return url
+    if text.startswith(root + "/"):
+        return url + text[len(root):]
+    return text

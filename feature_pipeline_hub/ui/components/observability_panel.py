@@ -22,7 +22,7 @@ from components import recaption_panel, train_panel
 from feature_pipeline.application import image_loss_service
 from feature_pipeline.domain import cost
 from feature_pipeline.domain.image_loss import stuck_names
-from feature_pipeline.domain import image_diversity
+from feature_pipeline.domain import image_diversity, image_insight
 from feature_pipeline.infrastructure import image_embed_runner, recaption_runner
 
 # Diffusion loss is dominated by the noise level sampled at each step, not by how
@@ -284,7 +284,7 @@ def _render_training_detail(lineage, active_images: int) -> None:
     with images:
         _render_image_loss(lineage)
         st.divider()
-        _render_image_diversity()
+        _render_image_diversity(lineage)
 
     with dataset:
         cols = st.columns(4)
@@ -414,7 +414,7 @@ SHOWN_GROUPS = 12
 SHOWN_UNIQUE = 12
 
 
-def _render_image_diversity() -> None:
+def _render_image_diversity(lineage) -> None:
     """What each image adds that the others do not: near-twins, and the only-of-their-kind.
 
     Read from the vision tower's embedding of every image, compared inside the dataset.
@@ -465,7 +465,14 @@ def _render_image_diversity() -> None:
     if missing:
         st.caption(f"{missing} image(s) have no analysis yet and are left out of these numbers.")
 
-    groups_tab, unique_tab = st.tabs([f"Similar shots ({len(report.groups)})", f"Unique ({len(unique)})"])
+    insights = _crossed_with_loss(lineage, samples, report)
+    groups_tab, unique_tab, crossed_tab = st.tabs(
+        [
+            f"Similar shots ({len(report.groups)})",
+            f"Unique ({len(unique)})",
+            f"With this training ({len(insights)})" if insights is not None else "With this training",
+        ]
+    )
     with groups_tab:
         if not report.groups:
             st.success("No group of similar shots: every image has a distinct neighbour.")
@@ -501,6 +508,67 @@ def _render_image_diversity() -> None:
             with columns[index % 6]:
                 state.render_thumbnail(sample.image_path, width=150)
                 st.caption(f"{Path(sample.image_path).name} · {item.nearest_similarity:.2f}")
+    with crossed_tab:
+        _render_crossed_tab(insights, by_path, report)
+
+
+_INSIGHT_TEXT = {
+    "protect": (
+        "Protect",
+        "Hard to learn and the only one of its kind. Do not drop it; more images like it would help.",
+    ),
+    "inspect": (
+        "Look at the caption and the picture",
+        "Hard to learn although similar images were not. What sets it apart is probably not its "
+        "content: a caption that disagrees with the picture, a bad crop, an artefact.",
+    ),
+    "spare": (
+        "Safe to leave out",
+        "Learned easily and duplicated by others. The first candidates if the set needs trimming.",
+    ),
+}
+
+
+def _crossed_with_loss(lineage, samples, report) -> dict[str, str] | None:
+    """Per-sample label from crossing the diversity report with this training's loss ranking."""
+    summary = state.image_loss_summary(lineage)
+    if summary is None:
+        return None
+    loss_verdicts = image_loss_service.verdicts_by_sample(summary, samples)
+    diversity_verdicts = {i.sample_id: i.verdict for i in report.images}
+    return dict(image_insight.combine(diversity_verdicts, loss_verdicts))
+
+
+def _render_crossed_tab(insights, by_path, report) -> None:
+    if insights is None:
+        st.caption(
+            "This training has no per-image loss, so there is nothing to cross with "
+            "(see the ranking above for when it is written)."
+        )
+        return
+    st.caption(
+        "Where the two readings meet: how hard an image was to learn in this training, and how "
+        "replaceable it is in the dataset. Most images are neither, and are not listed."
+    )
+    if not insights:
+        st.success("No image stands out in both readings.")
+        return
+    for kind in ("protect", "inspect", "spare"):
+        members = [sid for sid, label in insights.items() if label == kind]
+        if not members:
+            continue
+        title, why = _INSIGHT_TEXT[kind]
+        with st.container(border=True):
+            st.markdown(f"**{title}** · {len(members)}")
+            st.caption(why)
+            columns = st.columns(6)
+            for index, sample_id in enumerate(members[:12]):
+                sample = by_path.get(sample_id)
+                if sample is None:
+                    continue
+                with columns[index % 6]:
+                    state.render_thumbnail(sample.image_path, width=150)
+                    st.caption(Path(sample.image_path).name)
 
 
 def _render_embed_button(run, samples, missing: int, total: int) -> None:

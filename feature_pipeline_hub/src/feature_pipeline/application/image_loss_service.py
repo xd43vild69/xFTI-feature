@@ -10,6 +10,7 @@ samples themselves.
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
+from feature_pipeline.domain.image_loss import ImageLossSummary
 from feature_pipeline.domain.models import DatasetSample
 
 _COLLISION_MARK = "__"
@@ -52,3 +53,19 @@ def tiers_for(
 ) -> dict[str, str]:
     """sample_id -> tier, for the named images that could be located."""
     return {located[n].sample_id: tier for n in names if n in located}
+
+
+def verdicts_by_sample(
+    summary: ImageLossSummary, samples: Iterable[DatasetSample]
+) -> dict[str, str]:
+    """{sample_id: loss verdict} for every ranked image that maps back to a sample.
+
+    Entries the ranking could not judge ("insufficient": too few epochs) are left out:
+    "healthy" is a claim that the image was compared and kept up, and those were not.
+    """
+    located = locate_samples([entry.name for entry in summary.entries], samples)
+    return {
+        located[entry.name].sample_id: entry.verdict
+        for entry in summary.entries
+        if entry.name in located and entry.verdict != "insufficient"
+    }

@@ -23,6 +23,7 @@ from feature_pipeline.domain import cost, naming, run_health, run_verdict
 from feature_pipeline.domain.curation_report import Tier, WeightProfile, tier_counts
 from feature_pipeline.domain.models import DatasetSample, IngestionRun
 from feature_pipeline.infrastructure import checkpoint_files
+from feature_pipeline.infrastructure.app_settings import display_path
 from feature_pipeline.infrastructure import training_repository as training_repo
 from feature_pipeline.infrastructure import training_runner
 from feature_pipeline.infrastructure.database import get_connection
@@ -2250,7 +2251,8 @@ def _format_lora_option(info: checkpoint_files.CheckpointFileInfo) -> str:
     except OSError:
         size_str = "—"
     tag = "FINAL" if info.is_final else f"step {info.step}"
-    return f"{info.path.name} ({tag} · {size_str})"
+    resolution = f" · {info.resolution}px" if info.resolution else ""
+    return f"{info.path.name} ({tag} · {size_str}{resolution})"
 
 
 def _render_lora_download_control(path: Path, key_prefix: str, label: str) -> None:
@@ -2280,13 +2282,15 @@ def _render_generated_loras(run: training_repo.TrainingRun) -> None:
     output_dir, files = _list_run_loras(run)
     if not files:
         if run.status == "completed" and output_dir is not None:
-            st.caption(f"No se encontraron archivos `.safetensors` en `{output_dir}`.")
+            st.caption(
+                f"No se encontraron archivos `.safetensors` en `{display_path(output_dir)}`."
+            )
         return
 
     with st.container(border=True):
         st.markdown("#### LoRAs generados")
         if output_dir is not None:
-            st.caption(f"Ruta en disco: `{output_dir}`")
+            st.caption(f"Ruta en disco: `{display_path(output_dir)}`")
 
         selected = st.selectbox(
             "Archivo LoRA",

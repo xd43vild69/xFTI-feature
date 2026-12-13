@@ -145,3 +145,41 @@ def test_stale_run_id_is_rejected(tmp_path: Path) -> None:
 
 def test_missing_marker_is_rejected(tmp_path: Path) -> None:
     assert not belongs_to_run(str(tmp_path / "absent.txt"), "run-abc")
+
+
+# ── compiled-model key alignment ────────────────────────────────────────────
+
+def test_checkpoint_keys_gain_the_compile_wrapper_the_model_has():
+    """A resume restores after compiling the blocks; unwrapped keys matched none (448 of 528)."""
+    from krea2.checkpoints import align_to_compiled
+
+    model_names = [
+        "base_model.model.transformer_blocks.0._orig_mod.attn.to_q.lora_A.default.weight",
+        "base_model.model.transformer_blocks.1._orig_mod.ff.down.lora_B.default.weight",
+        "base_model.model.img_in.lora_A.default.weight",
+    ]
+    state = {
+        "base_model.model.transformer_blocks.0.attn.to_q.lora_A.weight": 1,
+        "base_model.model.transformer_blocks.1.ff.down.lora_B.weight": 2,
+        "base_model.model.img_in.lora_A.weight": 3,
+    }
+    assert align_to_compiled(state, model_names) == {
+        "base_model.model.transformer_blocks.0._orig_mod.attn.to_q.lora_A.weight": 1,
+        "base_model.model.transformer_blocks.1._orig_mod.ff.down.lora_B.weight": 2,
+        "base_model.model.img_in.lora_A.weight": 3,
+    }
+
+
+def test_an_uncompiled_model_leaves_keys_alone():
+    from krea2.checkpoints import align_to_compiled
+
+    state = {"base_model.model.transformer_blocks.0.attn.to_q.lora_A.weight": 1}
+    assert align_to_compiled(state, ["base_model.model.transformer_blocks.0.attn.to_q.lora_A.default.weight"]) == state
+
+
+def test_already_wrapped_keys_and_prefix_lookalikes_are_not_touched():
+    from krea2.checkpoints import align_to_compiled
+
+    names = ["m.blocks.1._orig_mod.w"]
+    state = {"m.blocks.1._orig_mod.w": 1, "m.blocks.10.w": 2}
+    assert align_to_compiled(state, names) == state

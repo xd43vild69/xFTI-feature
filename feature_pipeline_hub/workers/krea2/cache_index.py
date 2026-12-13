@@ -49,6 +49,28 @@ def read_manifest(cache_dir: str) -> set[str] | None:
         return None
 
 
+def read_resolution(cache_dir: str) -> int | None:
+    """The side, in pixels, of the square this cache was built at (e.g. 768, 1024), or None.
+
+    Read from `target_area` in cache_manifest.json — the same figure the pre-cache worker's
+    `res_label` turns into a folder name — so it names what the latents were *encoded* at,
+    which is what the trainer then learned from. None when the manifest is absent, predates
+    the key or is unreadable: the caller records nothing rather than a guess.
+
+    A cache's buckets keep the area but vary in aspect ratio, so the figure is the square
+    root of the area, not any single image's side.
+    """
+    path = os.path.join(cache_dir, "cache_manifest.json")
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            area = json.load(handle)["config"]["target_area"]
+    except Exception:
+        return None
+    if isinstance(area, bool) or not isinstance(area, (int, float)) or area <= 0:
+        return None
+    return int(round(area ** 0.5))
+
+
 def find_orphans(cache_names: list[str], cache_dir: str) -> list[str] | None:
     """Cached entries missing from the manifest, or None when there is no manifest.
 
