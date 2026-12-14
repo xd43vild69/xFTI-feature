@@ -1327,3 +1327,9 @@ def test_cache_and_model_dir_resolution_for_ltx23(fake_model_dir, tmp_path, monk
     krea_cache = training_service.cache_dir_for("test_ds", target_model="krea2")
     assert "cache" in str(krea_cache) and "cached_data_ltx23" not in str(krea_cache)
 
+
+
+def test_model_arch_is_read_from_the_settings_keys() -> None:
+    assert training_service.model_arch_of({"lora_key_prefix": "diffusion_model.", "lr": 1e-4}) == "ltx23"
+    assert training_service.model_arch_of({"max_text_tokens": 384}) == "ltx23"
+    assert training_service.model_arch_of({"lr": 1e-4, "lora_target": "attn+ff"}) == "krea2"

@@ -1914,7 +1914,12 @@ def _load_peer_curve(csv_path: str) -> tuple[list[int], list[float]]:
 
 
 def _peer_runs(run: training_repo.TrainingRun) -> list[training_repo.TrainingRun]:
-    """Earlier completed runs on the same dataset that ran long enough to compare."""
+    """Earlier completed runs on the same dataset and architecture, long enough to compare.
+
+    Architecture matters: a Krea 2 run's loss (~0.05) and step time say nothing about an
+    LTX 2.3 run's (~0.58), so mixing them made every LTX run look "above range".
+    """
+    arch = training_service.model_arch_of(run.config)
     with _db() as conn:
         candidates = training_repo.list_training_runs(conn, run.dataset_run_id)
     return [
@@ -1923,6 +1928,7 @@ def _peer_runs(run: training_repo.TrainingRun) -> list[training_repo.TrainingRun
         if other.kind == "train"
         and other.status == "completed"
         and other.training_run_id != run.training_run_id
+        and training_service.model_arch_of(other.config) == arch
         and run_health.is_usable_peer(other.metrics)
     ]
 

@@ -15,7 +15,7 @@ import shutil
 import sqlite3
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -935,6 +935,15 @@ def find_resume_points(conn: sqlite3.Connection, dataset_run_id: str) -> list[Re
     return points
 
 
+def model_arch_of(config: Mapping[str, object]) -> ModelArch:
+    """Which trainer a stored run's settings belong to.
+
+    LTX 2.3 settings carry keys Krea 2's never do. Runs are only comparable within one
+    architecture: loss scale, step time and gradient norm differ by an order of magnitude.
+    """
+    return "ltx23" if ("lora_key_prefix" in config or "max_text_tokens" in config) else "krea2"
+
+
 def resume_training(
     conn: sqlite3.Connection,
     *,
@@ -966,7 +975,7 @@ def resume_training(
         )
 
     config = dict(resume_point.config)
-    target_model: ModelArch = "ltx23" if ("lora_key_prefix" in config or "max_text_tokens" in config) else "krea2"
+    target_model = model_arch_of(config)
     _run_precache_blocking(
         conn,
         dataset_run_id=dataset_run_id,
