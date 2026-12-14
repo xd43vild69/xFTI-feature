@@ -107,13 +107,17 @@ def inject_lora(transformer: torch.nn.Module, cfg: LTX23TrainConfig) -> torch.nn
         else:
             raise exc
 
+    # Adapters train in fp32. In bf16 an Adam step of ~lr (1e-4) falls under half the spacing between
+    # representable values once a weight passes ~0.03, so updates round to nothing: measured on a
+    # 4400-step run, max|lora_B| froze at 0.0486 from step ~1000 on and the identity never came in.
+    # Krea 2's trainer keeps its LoRA in fp32 for the same reason; the cost here is a few MB.
     for module in model.modules():
         if hasattr(module, "lora_A"):
             for adapter in module.lora_A.values():
-                adapter.to(dtype=torch.bfloat16)
+                adapter.to(dtype=torch.float32)
         if hasattr(module, "lora_B"):
             for adapter in module.lora_B.values():
-                adapter.to(dtype=torch.bfloat16)
+                adapter.to(dtype=torch.float32)
 
     # Register gradient requirement hook on input projection layers
     def make_inputs_require_grad(module: torch.nn.Module, inputs: Any, output: Any) -> None:
