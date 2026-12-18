@@ -1,6 +1,6 @@
 """Terminal entry point for remote (RunPod) training: `python -m feature_pipeline.cli.remote`.
 
-Only `validate` exists so far. Exit codes: 0 all clear, 1 a check failed, 2 the config
+Commands: `init` (first-time setup) and `validate`. Exit codes: 0 all clear, 1 a check failed, 2 the config
 could not be loaded.
 """
 
@@ -11,6 +11,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from feature_pipeline.application.remote_init import ConsolePrompter, InitAborted, Prompter, run_init
 from feature_pipeline.application.remote_preflight import ConfigLoadError, load_config, run_preflight
 from feature_pipeline.domain.preflight import PreflightReport
 
@@ -31,13 +32,27 @@ def format_report(report: PreflightReport) -> str:
     return "\n".join(lines)
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, prompter: Prompter | None = None) -> int:
     parser = argparse.ArgumentParser(prog="xfti-remote")
     sub = parser.add_subparsers(dest="command", required=True)
     v = sub.add_parser("validate", help="check the config and everything a run needs; creates nothing")
     v.add_argument("config", type=Path)
     v.add_argument("--offline", action="store_true", help="skip the read-only network checks")
+    i = sub.add_parser("init", help="first-time setup: asks for what is missing and writes the config")
+    i.add_argument("config", type=Path, nargs="?", default=Path("remote.toml"))
     args = parser.parse_args(argv)
+
+    if args.command == "init":
+        if prompter is None and not sys.stdin.isatty():
+            print("error: init asks questions and needs an interactive terminal", file=sys.stderr)
+            return 2
+        try:
+            config = run_init(prompter or ConsolePrompter(), args.config)
+        except (InitAborted, KeyboardInterrupt, EOFError) as e:
+            print(f"stopped: {e}" if str(e) else "stopped", file=sys.stderr)
+            return 1
+        print(format_report(run_preflight(config, offline=True)))
+        return 0
 
     try:
         config = load_config(args.config)
