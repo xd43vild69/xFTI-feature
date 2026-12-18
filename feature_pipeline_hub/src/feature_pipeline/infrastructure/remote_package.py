@@ -86,7 +86,7 @@ def list_dataset_files(root: Path, exclude: list[str]) -> DatasetFiles:
 # ── Manifest ─────────────────────────────────────────────────────────────────
 
 
-def _sha256_file(path: Path) -> str:
+def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
         while chunk := f.read(_CHUNK):
@@ -96,7 +96,7 @@ def _sha256_file(path: Path) -> str:
 
 def build_manifest(root: Path, files: list[Path]) -> dict[str, object]:
     entries = [
-        {"path": p.relative_to(root).as_posix(), "size": p.stat().st_size, "sha256": _sha256_file(p)}
+        {"path": p.relative_to(root).as_posix(), "size": p.stat().st_size, "sha256": sha256_file(p)}
         for p in sorted(files)
     ]
     return {"version": MANIFEST_VERSION, "files": entries}
@@ -218,8 +218,23 @@ def package_dataset(
     captions = [c for c in selected.captions if c.with_suffix("") in image_stems]
     files = selected.images + captions
 
+    digest, total = write_archive(root, files, recipient, dest, encryptor=encryptor)
+    return PackageResult(dest, digest, len(files), total, len(selected.skipped_links))
+
+
+def write_archive(
+    root: Path,
+    files: list[Path],
+    recipient: str,
+    dest: Path,
+    *,
+    encryptor: Encryptor = age_encrypt,
+) -> tuple[str, int]:
+    """Encrypt `files` (paths under `root`) into `dest`. Returns (manifest digest, total bytes).
+
+    Shared by both directions: the dataset going up and the LoRA coming down.
+    """
     manifest = build_manifest(root, files)
-    digest = manifest_digest(manifest)
     manifest_bytes = json.dumps(manifest, sort_keys=True).encode("utf-8")
 
     with encryptor(recipient, dest) as sink, tarfile.open(fileobj=sink, mode="w|") as tar:
@@ -227,9 +242,7 @@ def package_dataset(
         for p in sorted(files):
             with p.open("rb") as f:
                 tar.addfile(_tarinfo(p.relative_to(root).as_posix(), p.stat().st_size), f)
-
-    total = sum(p.stat().st_size for p in files)
-    return PackageResult(dest, digest, len(files), total, len(selected.skipped_links))
+    return manifest_digest(manifest), sum(p.stat().st_size for p in files)
 
 
 # ── Unpack (also runs on the pod) ────────────────────────────────────────────
