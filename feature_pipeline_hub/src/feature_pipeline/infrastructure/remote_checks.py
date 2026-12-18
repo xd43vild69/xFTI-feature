@@ -19,6 +19,7 @@ from pathlib import Path
 
 from feature_pipeline.domain.preflight import Check, fail, ok, warn
 from feature_pipeline.domain.remote_config import RemoteRunConfig
+from feature_pipeline.infrastructure.remote_package import list_dataset_files
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 MIN_OUTPUT_FREE_BYTES = 1 * 1024**3
@@ -67,25 +68,24 @@ def check_dataset(config: RemoteRunConfig) -> list[Check]:
         return [fail("dataset.path", "local", f"dataset folder not found: {root}",
                      "create it or fix [dataset].path")]
 
-    excluded = [(root / e) for e in config.dataset.exclude]
     out: list[Check] = []
-    for e, p in zip(config.dataset.exclude, excluded):
-        if not p.exists():
+    for e in config.dataset.exclude:
+        if not (root / e).exists():
             out.append(warn("dataset.exclude", "local", f"excluded path matches nothing: {e}",
                             "check the spelling; an exclusion that matches nothing protects nothing"))
 
-    def is_excluded(p: Path) -> bool:
-        return any(p == x or _is_inside(p, x) for x in excluded)
-
-    files = [p for p in root.rglob("*") if p.is_file() and not is_excluded(p)]
-    images = [p for p in files if p.suffix.lower() in IMAGE_SUFFIXES]
+    selected = list_dataset_files(root, config.dataset.exclude)
+    images, txts = selected.images, selected.captions
+    if selected.skipped_links:
+        out.append(warn("dataset.symlinks", "local", f"{len(selected.skipped_links)} symlink(s) will not be packaged",
+                        "they can point outside the dataset; copy the real files in if you need them"))
     if not images:
         return out + [fail("dataset.images", "local", f"no images in {root} (after exclusions)",
                            "add .png/.jpg/.webp files, or relax [dataset].exclude")]
 
     missing = [p.name for p in images if not p.with_suffix(".txt").is_file()]
     images_stems = {p.with_suffix("") for p in images}
-    orphans = [p.name for p in files if p.suffix.lower() == ".txt" and p.with_suffix("") not in images_stems]
+    orphans = [p.name for p in txts if p.with_suffix("") not in images_stems]
 
     if missing:
         sample = ", ".join(missing[:3])
