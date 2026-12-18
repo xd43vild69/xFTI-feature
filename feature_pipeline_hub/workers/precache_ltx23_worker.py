@@ -137,6 +137,14 @@ def _cfg_bool(key: str, default: bool) -> bool:
     return bool(val)
 
 
+from ltx23.cache_index import (
+    PROMPT_META_SUFFIX,
+    latent_is_current,
+    orphan_cache_files,
+    prompt_is_current,
+    prompt_meta,
+    text_cache_files,
+)
 from ltx23.downloader import ensure_ltx23_model_downloaded
 
 MODEL_ID_RAW = str(_cfg_get("model_id", DEFAULTS["model_id"])).strip()
@@ -495,6 +503,26 @@ def encode_prompt(pipe: Any, prompt: str, text_device: str) -> Any:
     )
 
 
+def read_json(path: str) -> Any:
+    """The parsed file, or None if it is missing or unreadable."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def refresh_info_prompt(info_path: str, prompt: str, struct: Any) -> None:
+    """Keep a reused latent's info.json naming the caption it now trains with."""
+    info = read_json(info_path)
+    if not isinstance(info, dict) or (info.get("prompt") == prompt and info.get("prompt_structure") == struct):
+        return
+    info["prompt"] = prompt
+    if struct is not None:
+        info["prompt_structure"] = struct
+    atomic_json(info, info_path)
+
+
 def atomic_json(data: Any, path: str) -> None:
     tmp = f"{path}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -541,6 +569,14 @@ def preprocess_ltx23() -> None:
 
     torch.cuda.reset_peak_memory_stats()
 
+    # Samples no longer in the dataset: the trainer loads every latent in this folder.
+    bases = {os.path.splitext(f)[0] for f in images}
+    orphans = orphan_cache_files(os.listdir(CACHE_DIR), bases)
+    for name in orphans:
+        os.remove(os.path.join(CACHE_DIR, name))
+    if orphans:
+        print(f"Eliminados {len(orphans)} archivo(s) de caché de muestras que ya no están en el dataset.")
+
     # ── Phase 1: Text Prompt Pre-encoding ─────────────────────────────────────
     # Text encoders are executed while VAE remains on CPU, saving ~1.5 GB VRAM.
     print("\n--- Fase 1/2: Pre-codificación de Prompts de Texto ---")
@@ -560,23 +596,33 @@ def preprocess_ltx23() -> None:
         free_vram(custom_res)
 
     prompt_structures: dict[str, Any] = {}
+    reencoded = 0
     for idx, filename in enumerate(images, start=1):
         base = os.path.splitext(filename)[0]
-        prompt_struct_path = os.path.join(CACHE_DIR, f"{base}_prompt_structure.json")
-        if os.path.exists(prompt_struct_path):
-            try:
-                with open(prompt_struct_path, "r", encoding="utf-8") as f:
-                    prompt_structures[base] = json.load(f)
-                continue
-            except Exception:
-                pass
-
         prompt = read_prompt(base)
+        prompt_struct_path = os.path.join(CACHE_DIR, f"{base}_prompt_structure.json")
+        meta_path = os.path.join(CACHE_DIR, f"{base}{PROMPT_META_SUFFIX}")
+        meta = read_json(meta_path)
+        if os.path.exists(prompt_struct_path) and prompt_is_current(meta, prompt, MAX_SEQ_LEN):
+            struct = read_json(prompt_struct_path)
+            if struct is not None:
+                prompt_structures[base] = struct
+                continue
+
+        # Caption changed (or no record of what it was encoded from): drop the old
+        # encoder output and the trainer's connector output derived from it, which the
+        # trainer would otherwise keep reusing.
+        for name in text_cache_files(os.listdir(CACHE_DIR), base):
+            os.remove(os.path.join(CACHE_DIR, name))
+
         with torch.inference_mode():
             prompt_res = encode_prompt(pipe, prompt, text_device)
         struct = save_prompt_result(prompt_res, f"{base}_prompt")
+        atomic_json(prompt_meta(prompt, MAX_SEQ_LEN), meta_path)
         prompt_structures[base] = struct
+        reencoded += 1
         free_vram(prompt_res)
+    print(f"Prompts re-codificados: {reencoded}/{len(images)}")
 
     # ── Free Text Encoders before Phase 2 ─────────────────────────────────────
     # Unload text encoders to free GPU memory for VAE processing
@@ -599,13 +645,20 @@ def preprocess_ltx23() -> None:
         audio_path = os.path.join(CACHE_DIR, f"{base}_audio_latent.pt")
         info_path = os.path.join(CACHE_DIR, f"{base}_info.json")
 
-        if os.path.exists(video_path) and os.path.exists(audio_path) and os.path.exists(info_path):
+        with Image.open(os.path.join(DATASET_PATH, filename)) as probe:
+            bw, bh = bucket_size(probe.width, probe.height)
+
+        if (
+            os.path.exists(video_path)
+            and os.path.exists(audio_path)
+            and latent_is_current(read_json(info_path), bw, bh, NUM_FRAMES)
+        ):
+            refresh_info_prompt(info_path, read_prompt(base), prompt_structures.get(base))
             print(f"[{idx}/{len(images)}] Up to date / Omitido: {filename}")
             continue
 
-        print(f"[{idx}/{len(images)}] Procesando VAE: {filename}")
+        print(f"[{idx}/{len(images)}] Procesando VAE: {filename} ({bw}x{bh})")
         img = Image.open(os.path.join(DATASET_PATH, filename)).convert("RGB")
-        bw, bh = bucket_size(img.width, img.height)
 
         scale = max(bw / img.width, bh / img.height)
         img = img.resize((math.ceil(img.width * scale), math.ceil(img.height * scale)), Image.LANCZOS)

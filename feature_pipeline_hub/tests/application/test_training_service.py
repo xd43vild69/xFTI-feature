@@ -1320,6 +1320,34 @@ def test_start_training_ltx23_launches_ltx23_workers(conn, fake_model_dir, tmp_p
     training_runner.stop_process(train_run.pid, grace_period_seconds=1)
 
 
+def test_ltx23_resolution_reaches_the_precache_and_stays_out_of_the_train_settings(
+    conn, fake_model_dir, tmp_path, monkeypatch
+):
+    """The LTX pre-cache used to get the worker's 512^2 default whatever the UI chose."""
+    monkeypatch.setattr(
+        training_service, "PRECACHE_SCRIPT_LTX23", _write_stub(tmp_path, SUCCESSFUL_PRECACHE)
+    )
+    monkeypatch.setattr(training_service, "TRAIN_SCRIPT_LTX23", _write_stub(tmp_path, STUB_TRAIN))
+
+    training_run_id = training_service.start_training(
+        conn,
+        dataset_run_id="run-ltx-res",
+        dataset_name="video_concept",
+        trigger_word="sks_test",
+        config=training_service.LTX23TrainingConfig(total_steps=50, target_area=1024 * 1024),
+        target_model="ltx23",
+    )
+
+    runs = repo.list_training_runs(conn, dataset_run_id="run-ltx-res")
+    precache_run = next(r for r in runs if r.kind == "precache")
+    assert precache_run.config["target_area"] == 1024 * 1024
+    train_run = repo.get_training_run(conn, training_run_id)
+    assert "target_area" not in train_run.config
+
+    from feature_pipeline.infrastructure import training_runner
+    training_runner.stop_process(train_run.pid, grace_period_seconds=1)
+
+
 def test_cache_and_model_dir_resolution_for_ltx23(fake_model_dir, tmp_path, monkeypatch):
     cache_path = training_service.cache_dir_for("test_ds", target_model="ltx23")
     assert "cached_data_ltx23" in str(cache_path)

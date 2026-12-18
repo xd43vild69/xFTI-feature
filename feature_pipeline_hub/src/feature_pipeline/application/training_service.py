@@ -128,6 +128,9 @@ class LTX23TrainingConfig(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     checkpoint_name: str = ""
+    # Resolution of the VAE pre-cache. Hub-side only: the trainer reads each latent's own
+    # shape, so this goes to the pre-cache worker and never into the train settings.
+    target_area: int = Field(default=512 * 512, gt=0)
     total_steps: int = Field(default=2400, gt=0)
     lr: float = Field(default=1.0e-4, gt=0)
     lora_rank: int = Field(default=32, gt=0)
@@ -266,13 +269,15 @@ def cached_target_area(dataset_name: str, target_model: ModelArch = "krea2") -> 
     manifest recorded `target_area` has no such key, and reads as unknown rather than as
     a guess — the caller only warns on a *known* mismatch.
     """
+    cache_dir = cache_dir_for(dataset_name, target_model)
     try:
-        manifest = json.loads(
-            (cache_dir_for(dataset_name, target_model) / "cache_manifest.json").read_text(
-                encoding="utf-8"
-            )
-        )
-        area = manifest["config"]["target_area"]
+        if target_model == "ltx23":
+            # LTX 2.3's worker writes cache_info.json with the keys at the top level.
+            info = json.loads((cache_dir / "cache_info.json").read_text(encoding="utf-8"))
+            area = info["target_area"]
+        else:
+            manifest = json.loads((cache_dir / "cache_manifest.json").read_text(encoding="utf-8"))
+            area = manifest["config"]["target_area"]
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return area if isinstance(area, int) and area > 0 else None
@@ -595,7 +600,7 @@ def start_training(
         cache_dir=cache_dir,
         trigger_word=trigger_word,
         target_model=target_model,
-        target_area=config.target_area if isinstance(config, TrainingConfig) else None,
+        target_area=config.target_area,
     )
 
     return _launch_train(
@@ -734,12 +739,15 @@ def _launch_precache(
     script = precache_script_for(target_model)
 
     if target_model == "ltx23":
-        settings = LTX23PrecacheSettings(
+        ltx_settings = LTX23PrecacheSettings(
             model_id=str(model_dir),
             dataset_path=str(dataset_path),
             cache_dir=str(cache_dir),
             trigger_word=trigger_word,
-        ).model_dump()
+        )
+        if target_area is not None:
+            ltx_settings = ltx_settings.model_copy(update={"target_area": target_area})
+        settings = ltx_settings.model_dump()
     else:
         precache_kwargs: dict[str, object] = {
             "model_id": str(model_dir),
@@ -1252,7 +1260,7 @@ def _launch_train(
             output_dir=str(output_dir),
             trigger_word=trigger_word,
             project_name=config.checkpoint_name or dataset_name,
-            **config.model_dump(exclude={"checkpoint_name"}),
+            **config.model_dump(exclude={"checkpoint_name", "target_area"}),
         ).model_dump()
     else:
         settings = TrainSettings(

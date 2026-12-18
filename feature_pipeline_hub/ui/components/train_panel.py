@@ -278,10 +278,9 @@ def _warn_if_recache_needed(dataset_name: str, config: dict, target_model: str) 
     *known* mismatch warns: a cache from before the manifest recorded its resolution is
     left alone rather than guessed at.
     """
-    if target_model != "krea2":
-        return
-    cached = training_service.cached_target_area(dataset_name)
-    wanted = int(config.get("target_area", 1024 * 1024))
+    model: training_service.ModelArch = "ltx23" if target_model == "ltx23" else "krea2"
+    cached = training_service.cached_target_area(dataset_name, model)
+    wanted = int(config.get("target_area", 512 * 512 if model == "ltx23" else 1024 * 1024))
     if cached is None or cached == wanted:
         return
     side = lambda area: f"{int(area ** 0.5)}²"  # noqa: E731
@@ -291,6 +290,45 @@ def _warn_if_recache_needed(dataset_name: str, config: dict, target_model: str) 
         "different dataset name.",
         icon=":material/cached:",
     )
+
+
+# LTX 2.3 presets. Only the keys that differ between them are set, so applying one never
+# resets what the operator tuned elsewhere on the form.
+_LTX23_PRESETS: dict[str, dict[str, object]] = {
+    "1. Anterior (512², 900 actualizaciones)": {
+        "target_area": 512 * 512,
+        "total_steps": 3600,
+        "grad_accum_steps": 4,
+        "lr_schedule": "cosine",
+        "warmup_steps": 100,
+        "save_every": 200,
+    },
+    "2. Prueba identidad (768², 2000 actualizaciones)": {
+        # Lightricks' t2v_lora.yaml trains 2000 optimizer steps at grad accumulation 1 on a
+        # 768x512 bucket; our 512^2 cache left a face only a few latent cells wide (the VAE
+        # downsamples 32x). 768^2 first: 1024^2 has not been measured on 12 GB. Rank, LR,
+        # targets and NF4 base stay as before so that a change in likeness can be put down
+        # to resolution and update count.
+        "target_area": 768 * 768,
+        "total_steps": 2000,
+        "grad_accum_steps": 1,
+        "lr_schedule": "constant_with_warmup",
+        "warmup_steps": 100,
+        "save_every": 250,
+    },
+}
+
+
+def _apply_ltx23_preset(run_id: str, target_model: str) -> None:
+    """Apply the selected LTX 2.3 preset into session config and remount all form/JSON widgets."""
+    preset = _LTX23_PRESETS.get(str(st.session_state.get(f"ltx23_preset_select_{run_id}")))
+    if not preset:
+        return
+    config = _launch_config_state(run_id, target_model)
+    config.update(preset)
+    st.session_state[f"train_launch_json_error_{run_id}_{target_model}"] = None
+    _bump(f"train_launch_field_version_{run_id}_{target_model}")
+    _bump(f"train_launch_json_version_{run_id}_{target_model}")
 
 
 def _apply_krea2_preset(run_id: str, target_model: str) -> None:
@@ -820,6 +858,22 @@ def _render_new_run_form(
             ),
         )
 
+    else:
+        st.selectbox(
+            "🎛️ Plantilla LTX 2.3",
+            list(_LTX23_PRESETS),
+            index=None,
+            placeholder="Elegir plantilla…",
+            key=f"ltx23_preset_select_{run.run_id}",
+            on_change=_apply_ltx23_preset,
+            args=(run.run_id, target_model),
+            help=(
+                "Anterior reproduce el último run (512², 3600 micro-pasos con acumulación 4). "
+                "Prueba identidad sube a 768² y a 2000 actualizaciones reales, como el trainer "
+                "oficial; rank, LR y módulos no cambian, para comparar solo esas dos cosas."
+            ),
+        )
+
     form_tab, json_tab = st.tabs(["Form", "JSON"])
 
     with form_tab:
@@ -1096,6 +1150,26 @@ def _render_new_run_form(
                     "(Krea2's own math_ops.py docstring) — usually leave at 0 for this model."
                 )
         else:
+            _warn_if_recache_needed(run.concept.concept_name, config, target_model)
+            _ltx_res_opts = [1024 * 1024, 768 * 768, 512 * 512]
+            _ltx_res_labels = {
+                1024 * 1024: "1024×1024 (detalle de rostro)",
+                768 * 768: "768×768",
+                512 * 512: "512×512 (rápido, poco detalle fino)",
+            }
+            _ltx_res_val = int(config.get("target_area", 512 * 512))
+            st.selectbox(
+                "Training resolution", _ltx_res_opts,
+                index=_ltx_res_opts.index(_ltx_res_val) if _ltx_res_val in _ltx_res_opts else 2,
+                format_func=lambda area: _ltx_res_labels[area],
+                key=_field_key(run.run_id, "target_area", target_model),
+                on_change=_sync_fields_to_json, args=(run.run_id, target_model),
+                help=(
+                    "Resolución del pre-caché VAE. El VAE de LTX reduce 32×: a 512² una cara "
+                    "de un cuarto del encuadre ocupa unas 4×4 celdas latentes. Cambiarla rehace "
+                    "los latentes del dataset antes de entrenar."
+                ),
+            )
             with st.container(horizontal=True):
                 st.number_input(
                     "Warmup steps", min_value=0, step=10,
