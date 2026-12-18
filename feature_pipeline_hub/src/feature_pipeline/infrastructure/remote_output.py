@@ -72,11 +72,14 @@ def seal_outputs(
     dest: Path,
     *,
     latest_only: bool = False,
+    require_weights: bool = True,
     encryptor: Encryptor = age_encrypt,
 ) -> SealedOutput:
     """Runs on the pod: encrypt the run's result to `recipient` (the user's public key)."""
     files = select_output_files(output_dir, latest_only=latest_only)
-    if not any(p.suffix.lower() in RESULT_SUFFIXES for p in files):
+    if not files:
+        raise PackageError("the run left nothing to seal")
+    if require_weights and not any(p.suffix.lower() in RESULT_SUFFIXES for p in files):
         raise PackageError("the run produced no LoRA weights to seal")
     digest, _ = write_archive(output_dir, files, recipient, dest, encryptor=encryptor)
     return SealedOutput(dest.name, dest.stat().st_size, sha256_file(dest), digest, len(files))

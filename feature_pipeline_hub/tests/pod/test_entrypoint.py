@@ -1,0 +1,180 @@
+import io
+import json
+import os
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+from feature_pipeline.infrastructure.remote_output import SealedOutput, receive_output
+from feature_pipeline.infrastructure.remote_package import package_dataset
+from feature_pipeline.pod.entrypoint import (
+    EXIT_BAD_INPUT,
+    BadInput,
+    Envelope,
+    PodPaths,
+    WorkerResult,
+    read_envelope,
+    run_job,
+)
+
+IDENTITY = "# public key: age1x\nAGE-SECRET-KEY-1TOPSECRETIDENTITY\n"
+TOKEN = "hf_TOPSECRETTOKEN0000000000"
+
+
+@contextmanager
+def plain_encrypt(recipient, out_path):
+    with out_path.open("wb") as f:
+        yield f
+
+
+@contextmanager
+def plain_decrypt(identity_path, archive):
+    with archive.open("rb") as f:
+        yield f
+
+
+def _setup(tmp_path: Path, digest=None):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.png").write_bytes(b"PIX")
+    (src / "a.txt").write_text("caption")
+    paths = PodPaths(tmp_path / "work", tmp_path / "shm")
+    (paths.workdir / "in").mkdir(parents=True)
+    pkg = package_dataset(src, [], "age1x", paths.archive, encryptor=plain_encrypt)
+    job = {
+        "run_name": "t-001", "recipient": "age1user", "dataset_digest": digest or pkg.manifest_digest,
+        "max_runtime_hours": 4, "hf_repos": {"base": "org/base", "nf4": "org/nf4"},
+        "precache": {"target_area": 1048576}, "train": {"total_steps": 50, "lr": 1e-4},
+    }
+    return Envelope(IDENTITY, TOKEN, job), paths
+
+
+class Recorder:
+    def __init__(self, results=None, write_weights=True):
+        self.downloads = []
+        self.runs = []
+        self.results = results or {}
+        self.write_weights = write_weights
+
+    def download(self, item, dest, token):
+        self.downloads.append((item, token))
+
+    def run(self, script, settings, env_name, run_dir, log_path, seconds_left):
+        name = script.name
+        self.runs.append((name, settings, env_name, seconds_left))
+        out = Path(settings.get("output_dir", log_path.parent))
+        log_path.write_text(f"{name} log")
+        if name.startswith("train") and self.write_weights:
+            (out / "lora_step_50.safetensors").write_bytes(b"WEIGHTS")
+            (out / "train_log.csv").write_text("step,loss\n")
+        return self.results.get(name, WorkerResult(0))
+
+
+def _go(env, paths, rec, **kw):
+    return run_job(env, paths, Path("/opt/workers"), downloader=rec.download, runner=rec.run,
+                   encryptor=plain_encrypt, decryptor=plain_decrypt, **kw)
+
+
+def test_happy_path_stages_downloads_and_hands_back_a_verified_result(tmp_path):
+    env, paths = _setup(tmp_path)
+    rec = Recorder()
+    assert _go(env, paths, rec) == 0
+
+    assert [(d.repo, d.allow) for d, _ in rec.downloads] == [
+        ("org/base", None), ("org/nf4", ["index.json"]),
+        ("org/base", ["transformer/*"]), ("org/nf4", ["weights/*", "index.json"]),
+    ]
+    assert "transformer/*" in rec.downloads[0][0].ignore
+    assert [r[0] for r in rec.runs] == ["precache_ltx23_worker.py", "train_ltx23_worker.py"]
+    assert [r[2] for r in rec.runs] == ["PRECACHE_SETTINGS_PATH", "TRAIN_SETTINGS_PATH"]
+    train = rec.runs[1][1]
+    assert train["model_id"] == str(paths.model) and train["output_dir"] == str(paths.out)
+    assert train["total_steps"] == 50
+
+    # Sealed result opens locally and holds only weights and logs.
+    report = SealedOutput.from_json((paths.sealed / "report.json").read_text())
+    got = receive_output(paths.sealed / "result.age", report, tmp_path / "id", tmp_path / "local", decryptor=plain_decrypt)
+    assert "lora_step_50.safetensors" in got.files and "train.log" in got.files
+
+
+def test_secrets_reach_only_the_downloader_and_are_wiped(tmp_path, capsys):
+    env, paths = _setup(tmp_path)
+    rec = Recorder()
+    _go(env, paths, rec)
+    assert all(tok == TOKEN for _, tok in rec.downloads)
+    for _, settings, _, _ in rec.runs:
+        assert TOKEN not in json.dumps(settings) and "SECRET" not in json.dumps(settings)
+    out = capsys.readouterr().out
+    assert "TOPSECRET" not in out and "a.png" not in out and "caption" not in out
+    assert not paths.identity.exists() and not paths.dataset.exists() and not paths.cache.exists()
+    assert "TOPSECRET" not in (paths.workdir / "status.json").read_text()
+
+
+def test_wrong_dataset_stops_before_any_download(tmp_path):
+    env, paths = _setup(tmp_path, digest="0" * 64)
+    rec = Recorder()
+    assert _go(env, paths, rec) == 1
+    assert rec.downloads == [] and rec.runs == []
+    assert not paths.identity.exists() and not paths.dataset.exists()
+
+
+def test_precache_failure_skips_training_but_returns_the_logs(tmp_path):
+    env, paths = _setup(tmp_path)
+    rec = Recorder({"precache_ltx23_worker.py": WorkerResult(1)})
+    assert _go(env, paths, rec) == 1
+    assert [r[0] for r in rec.runs] == ["precache_ltx23_worker.py"]
+    report = SealedOutput.from_json((paths.sealed / "report.json").read_text())
+    got = receive_output(paths.sealed / "result.age", report, tmp_path / "id", tmp_path / "local", decryptor=plain_decrypt)
+    assert set(got.files) == {"precache.log"}
+
+
+def test_deadline_in_training_exits_3_and_returns_only_the_latest_checkpoint(tmp_path):
+    env, paths = _setup(tmp_path)
+    paths.out.mkdir(parents=True, exist_ok=True)
+    (paths.out / "lora_step_10.safetensors").write_bytes(b"OLD")
+    os.utime(paths.out / "lora_step_10.safetensors", (1, 1))
+    rec = Recorder({"train_ltx23_worker.py": WorkerResult(130, timed_out=True)})
+    assert _go(env, paths, rec) == 3
+    report = SealedOutput.from_json((paths.sealed / "report.json").read_text())
+    got = receive_output(paths.sealed / "result.age", report, tmp_path / "id", tmp_path / "local", decryptor=plain_decrypt)
+    assert [n for n in got.files if n.endswith(".safetensors")] == ["lora_step_50.safetensors"]
+
+
+def test_workers_get_the_time_that_is_left(tmp_path):
+    env, paths = _setup(tmp_path)
+    now = [0.0]
+    rec = Recorder()
+
+    def run(script, settings, env_name, run_dir, log_path, seconds_left):
+        now[0] += 3600  # each phase takes an hour
+        return rec.run(script, settings, env_name, run_dir, log_path, seconds_left)
+
+    run_job(env, paths, Path("/w"), downloader=rec.download, runner=run, clock=lambda: now[0],
+            encryptor=plain_encrypt, decryptor=plain_decrypt)
+    assert [r[3] for r in rec.runs] == [4 * 3600, 3 * 3600]
+
+
+def test_an_unexpected_crash_still_wipes_everything(tmp_path):
+    env, paths = _setup(tmp_path)
+
+    def boom(*a):
+        raise RuntimeError("worker launcher broke")
+
+    with pytest.raises(RuntimeError):
+        run_job(env, paths, Path("/w"), downloader=Recorder().download, runner=boom,
+                encryptor=plain_encrypt, decryptor=plain_decrypt)
+    assert not paths.identity.exists() and not paths.dataset.exists()
+
+
+def test_envelope_validation_never_echoes_secrets():
+    good = {"identity": IDENTITY, "hf_token": TOKEN, "job": {
+        "run_name": "r", "recipient": "age1u", "dataset_digest": "d", "max_runtime_hours": 1,
+        "hf_repos": {}, "precache": {}, "train": {}}}
+    assert read_envelope(io.StringIO(json.dumps(good) + "\n")).hf_token == TOKEN
+    for bad in ("", "not json", json.dumps({**good, "identity": "TOPSECRET-not-a-key"}),
+                json.dumps({**good, "job": {"run_name": "r"}})):
+        with pytest.raises(BadInput) as e:
+            read_envelope(io.StringIO(bad))
+        assert "TOPSECRET" not in str(e.value) and TOKEN not in str(e.value)
+    assert EXIT_BAD_INPUT == 2

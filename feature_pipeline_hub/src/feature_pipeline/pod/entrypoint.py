@@ -1,0 +1,299 @@
+"""Runs inside the pod: decrypt the dataset, fetch the model, pre-cache, train, seal, wipe.
+
+Standard library only (plus `huggingface_hub`, imported lazily by the default downloader),
+so the pod carries a handful of files and not the app. Secrets arrive as ONE JSON line on
+stdin, never in argv, environment variables or the image, and the HF token is never
+written to disk. The one thing that must exist as a file is the run's age identity, and it
+is placed in /dev/shm (RAM) and removed first thing in cleanup.
+
+Whatever happens, the last steps run: seal what exists to the user's public key, then wipe.
+A run that fails or hits the deadline still hands back its last checkpoint and its logs.
+
+Exit codes: 0 finished, 1 a phase failed, 2 bad input, 3 deadline reached.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TextIO
+
+from feature_pipeline.infrastructure.remote_output import SealedOutput, seal_outputs
+from feature_pipeline.infrastructure.remote_package import (
+    Decryptor,
+    Encryptor,
+    PackageError,
+    age_decrypt,
+    age_encrypt,
+    extract_archive,
+    manifest_digest,
+)
+from feature_pipeline.pod.model_plan import Download, precache_downloads, train_downloads
+
+EXIT_OK, EXIT_FAILED, EXIT_BAD_INPUT, EXIT_DEADLINE = 0, 1, 2, 3
+INTERRUPT_GRACE_SECONDS = 180  # the trainer checkpoints on SIGINT; give it time to write
+POLL_SECONDS = 2.0
+
+
+class BadInput(Exception):
+    """The envelope is missing or malformed. The message never echoes its content."""
+
+
+@dataclass(frozen=True)
+class Envelope:
+    identity: str
+    hf_token: str
+    job: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class PodPaths:
+    workdir: Path  # container disk: model, cache, outputs
+    shm: Path  # RAM: decrypted dataset and the identity
+
+    @property
+    def archive(self) -> Path:
+        return self.workdir / "in" / "dataset.age"
+
+    @property
+    def identity(self) -> Path:
+        return self.shm / "identity.txt"
+
+    @property
+    def dataset(self) -> Path:
+        return self.shm / "dataset"
+
+    @property
+    def model(self) -> Path:
+        return self.workdir / "model"
+
+    @property
+    def cache(self) -> Path:
+        return self.workdir / "cache"
+
+    @property
+    def out(self) -> Path:
+        return self.workdir / "out"
+
+    @property
+    def sealed(self) -> Path:
+        return self.workdir / "sealed"
+
+    @property
+    def runs(self) -> Path:
+        return self.workdir / "runs"
+
+
+@dataclass(frozen=True)
+class WorkerResult:
+    exit_code: int
+    timed_out: bool = False
+
+
+Downloader = Callable[[Download, Path, str], None]
+WorkerRunner = Callable[[Path, dict[str, Any], str, Path, Path, float], WorkerResult]
+Clock = Callable[[], float]
+
+
+# ── Input ────────────────────────────────────────────────────────────────────
+
+
+def read_envelope(stream: TextIO) -> Envelope:
+    line = stream.readline()
+    try:
+        data = json.loads(line)
+        identity, token, job = str(data["identity"]), str(data["hf_token"]), data["job"]
+    except (ValueError, KeyError, TypeError) as e:
+        raise BadInput("stdin must carry one JSON line with identity, hf_token and job") from e
+    if "AGE-SECRET-KEY-" not in identity or not token or not isinstance(job, dict):
+        raise BadInput("the envelope is incomplete")
+    for key in ("run_name", "recipient", "dataset_digest", "max_runtime_hours", "hf_repos", "precache", "train"):
+        if key not in job:
+            raise BadInput(f"job is missing '{key}'")
+    return Envelope(identity, token, job)
+
+
+# ── Defaults for the real pod ────────────────────────────────────────────────
+
+
+def default_downloader(item: Download, dest: Path, token: str) -> None:
+    from huggingface_hub import snapshot_download  # type: ignore[import-not-found,unused-ignore]
+
+    snapshot_download(
+        repo_id=item.repo, local_dir=str(dest), token=token, max_workers=4,
+        allow_patterns=item.allow, ignore_patterns=item.ignore,
+    )
+
+
+def default_worker_runner(
+    script: Path, settings: dict[str, Any], env_name: str, run_dir: Path, log_path: Path, seconds_left: float
+) -> WorkerResult:
+    """Run a worker as its own process group; on the deadline, interrupt it so it checkpoints."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    settings_path = run_dir / "settings.json"
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    python = os.environ.get("XFTI_WORKER_PYTHON", sys.executable)
+    # Workers must not inherit the secrets this process was handed.
+    env = {k: v for k, v in os.environ.items() if k not in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
+    env[env_name] = str(settings_path)
+    with log_path.open("ab") as log:
+        proc = subprocess.Popen(
+            [python, "-u", str(script)], cwd=str(script.parent), env=env,
+            stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
+        )
+        deadline = time.monotonic() + seconds_left
+        timed_out = False
+        while proc.poll() is None:
+            if time.monotonic() >= deadline and not timed_out:
+                timed_out = True
+                os.killpg(proc.pid, signal.SIGINT)
+                deadline = time.monotonic() + INTERRUPT_GRACE_SECONDS
+            elif time.monotonic() >= deadline and timed_out:
+                os.killpg(proc.pid, signal.SIGKILL)
+            time.sleep(POLL_SECONDS)
+    return WorkerResult(proc.returncode, timed_out)
+
+
+# ── The job ──────────────────────────────────────────────────────────────────
+
+
+def _emit(event: str, **fields: Any) -> None:
+    """One JSON line per event: phase names and counts, never filenames or captions."""
+    print(json.dumps({"event": event, **fields}, sort_keys=True), flush=True)
+
+
+def _write_status(paths: PodPaths, status: dict[str, Any]) -> None:
+    tmp = paths.workdir / "status.json.tmp"
+    tmp.write_text(json.dumps(status, sort_keys=True), encoding="utf-8")
+    tmp.replace(paths.workdir / "status.json")
+
+
+def _wipe(paths: PodPaths) -> None:
+    # Identity first: it is the only key to the dataset archive still on disk.
+    paths.identity.unlink(missing_ok=True)
+    for d in (paths.dataset, paths.cache):
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def run_job(
+    env: Envelope,
+    paths: PodPaths,
+    workers_dir: Path,
+    *,
+    downloader: Downloader = default_downloader,
+    runner: WorkerRunner = default_worker_runner,
+    clock: Clock = time.monotonic,
+    encryptor: Encryptor = age_encrypt,
+    decryptor: Decryptor = age_decrypt,
+) -> int:
+    job = env.job
+    started = clock()
+    deadline = started + float(job["max_runtime_hours"]) * 3600
+    outcome = {"phase": "start", "ok": False, "timed_out": False}
+    code = EXIT_FAILED
+
+    for d in (paths.workdir, paths.shm, paths.out, paths.runs):
+        d.mkdir(parents=True, exist_ok=True)
+    paths.shm.chmod(0o700)
+
+    def left() -> float:
+        return max(0.0, deadline - clock())
+
+    def phase(name: str) -> None:
+        outcome["phase"] = name
+        _emit("phase", name=name, seconds_left=int(left()))
+        _write_status(paths, outcome)
+
+    try:
+        paths.identity.write_text(env.identity, encoding="utf-8")
+        paths.identity.chmod(0o600)
+
+        phase("decrypt")
+        manifest = extract_archive(paths.archive, paths.identity, paths.dataset, decryptor=decryptor)
+        if manifest_digest(manifest) != job["dataset_digest"]:
+            raise PackageError("the dataset is not the one that was sent")
+        _emit("dataset", files=len(manifest["files"]))  # type: ignore[arg-type]
+
+        repos = job["hf_repos"]
+        phase("download-precache")
+        for item in precache_downloads(repos["base"], repos["nf4"]):
+            downloader(item, paths.model, env.hf_token)
+
+        shared = {"model_id": str(paths.model), "dataset_path": str(paths.dataset), "cache_dir": str(paths.cache)}
+        phase("precache")
+        r = runner(workers_dir / "precache_ltx23_worker.py", {**job["precache"], **shared},
+                   "PRECACHE_SETTINGS_PATH", paths.runs / "precache", paths.out / "precache.log", left())
+        if r.timed_out or r.exit_code != 0:
+            outcome["timed_out"] = r.timed_out
+            raise _PhaseFailed("precache", r)
+
+        phase("download-train")
+        for item in train_downloads(repos["base"], repos["nf4"]):
+            downloader(item, paths.model, env.hf_token)
+
+        phase("train")
+        r = runner(workers_dir / "train_ltx23_worker.py", {**job["train"], **shared, "output_dir": str(paths.out)},
+                   "TRAIN_SETTINGS_PATH", paths.runs / "train", paths.out / "train.log", left())
+        if r.timed_out or r.exit_code != 0:
+            outcome["timed_out"] = r.timed_out
+            raise _PhaseFailed("train", r)
+        outcome["ok"] = True
+        code = EXIT_OK
+    except _PhaseFailed as e:
+        _emit("failed", phase=e.phase, exit_code=e.result.exit_code, timed_out=e.result.timed_out)
+        code = EXIT_DEADLINE if e.result.timed_out else EXIT_FAILED
+    except (PackageError, OSError) as e:
+        _emit("failed", phase=outcome["phase"], reason=type(e).__name__)
+        code = EXIT_FAILED
+    finally:
+        sealed = _seal(env, paths, partial=not outcome["ok"], encryptor=encryptor)
+        _wipe(paths)
+        outcome.update(phase="done", exit_code=code, sealed=sealed.file if sealed else None)
+        _write_status(paths, outcome)
+        _emit("done", exit_code=code, sealed=bool(sealed))
+    return code
+
+
+class _PhaseFailed(Exception):
+    def __init__(self, phase: str, result: WorkerResult) -> None:
+        super().__init__(phase)
+        self.phase = phase
+        self.result = result
+
+
+def _seal(env: Envelope, paths: PodPaths, *, partial: bool, encryptor: Encryptor) -> SealedOutput | None:
+    """Seal to the user's PUBLIC key. A failed run still returns its last checkpoint and logs."""
+    paths.sealed.mkdir(parents=True, exist_ok=True)
+    dest = paths.sealed / "result.age"
+    try:
+        report = seal_outputs(paths.out, env.job["recipient"], dest, latest_only=partial, require_weights=not partial,
+                              encryptor=encryptor)
+    except (PackageError, OSError) as e:
+        _emit("seal_failed", reason=type(e).__name__)
+        return None
+    (paths.sealed / "report.json").write_text(report.to_json(), encoding="utf-8")
+    _emit("sealed", report=json.loads(report.to_json()))
+    return report
+
+
+def main() -> int:
+    try:
+        env = read_envelope(sys.stdin)
+    except BadInput as e:
+        print(f"error: {e}", file=sys.stderr)
+        return EXIT_BAD_INPUT
+    paths = PodPaths(Path(os.environ.get("XFTI_WORKDIR", "/workspace")), Path(os.environ.get("XFTI_SHM", "/dev/shm/xfti")))
+    workers = Path(os.environ.get("XFTI_WORKERS_DIR", "/opt/xfti/workers"))
+    return run_job(env, paths, workers)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
