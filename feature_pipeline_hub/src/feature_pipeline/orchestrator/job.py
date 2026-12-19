@@ -21,8 +21,10 @@ REMOTE_CODE = "/opt/xfti"
 REMOTE_ARCHIVE_DIR = "/workspace/in"
 REMOTE_ARCHIVE = f"{REMOTE_ARCHIVE_DIR}/dataset.age"
 REMOTE_VENV = "/workspace/venv"
+REMOTE_RESUME = f"{REMOTE_ARCHIVE_DIR}/resume.age"
 REMOTE_SEALED_DIR = "/workspace/sealed"
 REMOTE_SEALED = f"{REMOTE_SEALED_DIR}/result.age"
+REMOTE_RESUME_SEALED = f"{REMOTE_SEALED_DIR}/resume.age"
 MIN_FREE_DISK_FRACTION = 0.7
 # The local timer is the last resort, so it must not fire before the pod has had its own limit,
 # the trainer's checkpoint grace (180 s) and time to seal and for us to download. It starts from
@@ -48,7 +50,7 @@ def pod_spec(config: RemoteRunConfig, attempt: int) -> PodSpec:
     )
 
 
-def build_job(config: RemoteRunConfig, dataset_digest: str) -> dict[str, Any]:
+def build_job(config: RemoteRunConfig, dataset_digest: str, resume: dict[str, Any] | None = None) -> dict[str, Any]:
     if len(config.huggingface.repos) != 2:
         raise JobError("[huggingface] repos must list exactly two repos: the base model, then the NF4 weights")
     base, nf4 = config.huggingface.repos
@@ -76,6 +78,8 @@ def build_job(config: RemoteRunConfig, dataset_digest: str) -> dict[str, Any]:
         "train": train,
         "stop_after": config.run.stop_after,
         "stream_checkpoints": config.output.stream_checkpoints,
+        "keep_resume_state": config.output.keep_resume_state,
+        **({"resume": resume} if resume else {}),
         "check_env": True,
         # The disk we pay for should be mostly free on arrival; a pod that is not is a bad host.
         "min_ram_gb": config.runpod.min_ram_gb if config.run.stop_after == "full" else 0,

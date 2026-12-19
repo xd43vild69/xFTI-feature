@@ -6,6 +6,7 @@ before any credential is used on the network. Nothing here has a cost.
 
 from __future__ import annotations
 
+import json
 import os
 import tomllib
 from collections.abc import Mapping
@@ -75,6 +76,44 @@ def check_training(config: RemoteRunConfig) -> list[Check]:
     return out
 
 
+def check_resume(config: RemoteRunConfig) -> list[Check]:
+    """A resume that cannot work must fail here: the trainer restarts at step 0 on a rank mismatch."""
+    if not config.run.resume_from:
+        return []
+    root = Path(config.run.resume_from).expanduser()
+    needed = ("current_step.txt", "optimizer.pt", "resume_checkpoint/adapter_model.safetensors",
+              "resume_checkpoint/adapter_config.json")
+    missing = [n for n in needed if not (root / n).is_file()]
+    if not root.is_dir() or missing:
+        return [fail("resume.files", "config", f"{root} is not a complete resume state"
+                     + (f" (missing: {', '.join(missing)})" if root.is_dir() else ""),
+                     "point resume_from at the `<run>.resume` folder an earlier run saved")]
+    if config.run.stop_after != "full":
+        return [fail("resume.stop_after", "config", "resume_from needs stop_after = \"full\"",
+                     "a run that stops after the pre-cache never trains")]
+    try:
+        step = int((root / "current_step.txt").read_text(encoding="utf-8").strip())
+        saved_rank = int(json.loads((root / "resume_checkpoint/adapter_config.json").read_text(encoding="utf-8"))["r"])
+        training = LTX23TrainingConfig.model_validate(config.training)
+    except (ValueError, KeyError, TypeError, ValidationError) as e:
+        return [fail("resume.read", "config", f"the resume state cannot be read ({type(e).__name__})")]
+    out: list[Check] = []
+    if training.total_steps <= step:
+        out.append(fail("resume.steps", "config",
+                        f"the saved state is at step {step} but total_steps is {training.total_steps}",
+                        "raise total_steps above the step it stopped at"))
+    if saved_rank != training.lora_rank:
+        out.append(fail("resume.rank", "config",
+                        f"the saved adapter has rank {saved_rank} but [training] lora_rank is {training.lora_rank}",
+                        "use the same rank: the trainer would silently start from step 0 instead"))
+    if not out:
+        out.append(ok("resume.state", "config", f"resumes from step {step} to {training.total_steps}"))
+        out.append(warn("resume.schedule", "config",
+                        "the cosine LR schedule is recomputed for the new total_steps, so the rate at the resume "
+                        "point is higher than where the earlier run ended"))
+    return out
+
+
 def run_preflight(
     config: RemoteRunConfig,
     *,
@@ -88,6 +127,7 @@ def run_preflight(
     report = PreflightReport()
 
     report.extend(check_training(config))
+    report.extend(check_resume(config))
     if not report.ok:
         return report
 

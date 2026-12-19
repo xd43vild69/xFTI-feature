@@ -141,6 +141,8 @@ def _run_on_manual_pod(
     if result.received is not None:
         print(f"  saved in {Path(config.output.dir).expanduser() / config.run.name}: "
               + ", ".join(sorted(result.received.files)))
+    if result.resume_dir is not None:
+        print(f"  to continue this LoRA later: [run] resume_from = \"{result.resume_dir}\" and a higher total_steps")
     for note in result.notes:
         print(f"  note: {note}")
     print("\n!! The pod is STILL RUNNING and billing. Destroy it in the RunPod console when you are done.")
@@ -160,7 +162,8 @@ def _show_event(event: dict[str, object]) -> None:
                 print(f"  pod:   [{problem.get('level')}] {problem.get('message')}")
         return
     if name not in ("phase", "dataset", "probe", "stopped", "failed", "done", "seal_failed", "sealed",
-                    "checkpoint_sealed", "checkpoint_received", "checkpoint_seal_failed"):
+                    "checkpoint_sealed", "checkpoint_received", "checkpoint_seal_failed",
+                    "resume", "resume_sealed", "resume_seal_failed"):
         return
     shown = ("name", "files", "mbps", "after", "phase", "reason", "exit_code", "index")
     detail = " ".join(f"{k}={event[k]}" for k in shown if k in event)

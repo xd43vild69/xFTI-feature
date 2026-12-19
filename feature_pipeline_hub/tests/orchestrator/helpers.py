@@ -104,8 +104,10 @@ class FakeSession:
     def _remote(self, remote: str) -> Path:
         mapping = {"/workspace/in/dataset.age": self.paths.archive, "/tmp/xfti.tar": self.root / "xfti.tar",
                    "/workspace/sealed/result.age": self.paths.sealed / "result.age"}
-        if remote.startswith("/workspace/sealed/ckpt-"):
+        if remote.startswith("/workspace/sealed/ckpt-") or remote == "/workspace/sealed/resume.age":
             return self.paths.sealed / remote.rsplit("/", 1)[1]
+        if remote == "/workspace/in/resume.age":
+            return self.paths.resume
         return mapping[remote]
 
     def host_fingerprint(self):
@@ -117,6 +119,10 @@ class FakeSession:
         dest = self._remote(remote)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(local, dest)
+        if self.b.tamper_resume_upload and remote.endswith("resume.age"):
+            data = bytearray(dest.read_bytes())
+            data[len(data) // 2] ^= 0xFF
+            dest.write_bytes(bytes(data))
 
     def download(self, remote, local):
         self.b.downloads += 1
@@ -159,6 +165,10 @@ class FakeSession:
             out = Path(settings.get("output_dir", log_path.parent))
             log_path.write_text("log")
             if script.name.startswith("train"):
+                self.b.seen_at_train = sorted(p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file())
+                for name, payload in self.b.resume_files.items():
+                    (out / name).parent.mkdir(parents=True, exist_ok=True)
+                    (out / name).write_bytes(payload)
                 for name, payload in self.b.checkpoints:
                     (out / name).write_bytes(safetensors_bytes(payload))
                 (out / "lora_final.safetensors").write_bytes(b"LORA-WEIGHTS" * 100)
@@ -181,6 +191,9 @@ class Behavior:
     def __init__(self, **kw):
         self.exit_codes: dict[int, int] = {}
         self.train_exit = 0
+        self.resume_files: dict[str, bytes] = {}  # what the fake trainer leaves for a later resume
+        self.seen_at_train: list[str] | None = None  # the output folder as the trainer found it
+        self.tamper_resume_upload = False
         self.checkpoints: list[tuple[str, bytes]] = []  # (name, payload) the fake trainer exports
         self.bootstrap_exit = 0
         self.bundle_mismatch = False

@@ -38,6 +38,7 @@ from feature_pipeline.infrastructure.remote_package import (
     age_encrypt,
     generate_ephemeral_key,
     package_dataset,
+    write_archive,
 )
 from feature_pipeline.orchestrator import job as jobmod
 from feature_pipeline.orchestrator.audit import AuditRecord, append_record
@@ -88,6 +89,7 @@ class Deps:
 class RunResult:
     outcome: str
     received: ReceivedOutput | None = None
+    resume_dir: Path | None = None  # where the state to continue this run was saved, if it was
     pod_ids: list[str] = field(default_factory=list)
     destruction_confirmed: bool = False
     kept_pod: str | None = None
@@ -104,6 +106,7 @@ class _Attempt:
     outcome: str  # "completed" | "failed" | "deadline" | retryable name | "error"
     events: Events
     received: ReceivedOutput | None = None
+    resume: ReceivedOutput | None = None
     keep_pod: bool = False
     notes: list[str] = field(default_factory=list)
 
@@ -149,7 +152,7 @@ def _remote(session: RemoteSession, command: str, what: str, *, stdin_text: str 
 
 def _stage_and_run(session: RemoteSession, config: RemoteRunConfig, bundle: Bundle, archive: Path,
                    envelope: str, events: Events, d: Deps, watchdog: Watchdog | None,
-                   fetcher: CheckpointFetcher | None = None) -> int:
+                   fetcher: CheckpointFetcher | None = None, resume: Path | None = None) -> int:
     _remote(session, jobmod.prepare_command(), "preparing the pod")
     session.upload(bundle.path, jobmod.REMOTE_BUNDLE)
 
@@ -160,6 +163,8 @@ def _stage_and_run(session: RemoteSession, config: RemoteRunConfig, bundle: Bund
     _remote(session, jobmod.extract_command(), "extracting the code bundle")
 
     session.upload(archive, jobmod.REMOTE_ARCHIVE)
+    if resume is not None:
+        session.upload(resume, jobmod.REMOTE_RESUME)
     # No secret is on the pod yet, so its output (apt, pip) is safe to keep: without it a failed
     # bootstrap says only "exit 1" and the only way to learn why is to pay for another pod.
     tail: deque[str] = deque(maxlen=15)
@@ -185,23 +190,24 @@ def _stage_and_run(session: RemoteSession, config: RemoteRunConfig, bundle: Bund
 
 
 def _download_result(session: RemoteSession, events: Events, identity: Path, dest: Path,
-                     config: RemoteRunConfig, d: Deps, workdir: Path) -> tuple[ReceivedOutput | None, list[str]]:
-    sealed_event = events.find("sealed")
+                     config: RemoteRunConfig, d: Deps, workdir: Path, *, event_name: str = "sealed",
+                     remote: str = jobmod.REMOTE_SEALED, what: str = "result") -> tuple[ReceivedOutput | None, list[str]]:
+    sealed_event = events.find(event_name)
     if sealed_event is None:
-        return None, ["the pod sealed no result"]
+        return None, [f"the pod sealed no {what}"]
     report = SealedOutput.from_json(json.dumps(sealed_event["report"]))
-    local = workdir / "result.age"
+    local = workdir / f"{what}.age"
     last = ""
     for i in range(d.download_attempts):
         try:
-            session.download(jobmod.REMOTE_SEALED, local)
+            session.download(remote, local)
             received = receive_output(local, report, identity, dest, decryptor=d.decryptor)
             return received, []
         except (PackageError, OSError) as e:
             last = f"{type(e).__name__}: {e}"
             if i < d.download_attempts - 1:
                 d.sleep(d.poll_seconds)
-    return None, [f"could not download and verify the result after {d.download_attempts} attempts ({last})"]
+    return None, [f"could not download and verify the {what} after {d.download_attempts} attempts ({last})"]
 
 
 def execute_run(config: RemoteRunConfig, d: Deps) -> RunResult:
@@ -228,17 +234,21 @@ def execute_run(config: RemoteRunConfig, d: Deps) -> RunResult:
         archive = workdir / "dataset.age"
         package = package_dataset(Path(config.dataset.path).expanduser(), config.dataset.exclude,
                                   key.recipient, archive, encryptor=d.encryptor)
+        resume_archive: Path | None = None
+        resume_info: dict[str, object] | None = None
+        if config.run.resume_from:
+            resume_archive, resume_info = _package_resume(config, key.recipient, workdir, d)
         bundle = d.bundle_builder(workdir / "xfti.tar")
         identity_file = Path(config.crypto.age_identity).expanduser()
         dest = Path(config.output.dir).expanduser() / config.run.name
         envelope = json.dumps({"identity": key.identity, "hf_token": token,
-                               "job": jobmod.build_job(config, package.manifest_digest)})
+                               "job": jobmod.build_job(config, package.manifest_digest, resume_info)})
 
         # A pod handed over by the user cannot be replaced by another one, so there is one attempt.
         attempts = config.runpod.max_attempts if d.manage_pods else 1
         for attempt in range(1, attempts + 1):
             attempt_result, pod, pod_cost = _one_attempt(config, d, attempt, bundle, archive,
-                                                         envelope, identity_file, dest, workdir)
+                                                         envelope, identity_file, dest, workdir, resume_archive)
             cost += pod_cost
             if pod is not None:
                 result.pod_ids.append(pod.id)
@@ -248,6 +258,8 @@ def execute_run(config: RemoteRunConfig, d: Deps) -> RunResult:
                 mbps = float(probe["mbps"])  # type: ignore[arg-type]
             result.notes += attempt_result.notes
             result.outcome, result.received = attempt_result.outcome, attempt_result.received
+            if attempt_result.resume is not None:
+                result.resume_dir = attempt_result.resume.directory
             if attempt_result.keep_pod and pod is not None:
                 result.kept_pod = pod.id
             if not d.manage_pods and pod is not None:
@@ -280,6 +292,18 @@ def execute_run(config: RemoteRunConfig, d: Deps) -> RunResult:
     return result
 
 
+def _package_resume(config: RemoteRunConfig, recipient: str, workdir: Path, d: Deps) -> tuple[Path, dict[str, object]]:
+    """Encrypt the state of an earlier run for the pod. Returns the archive and what the job says about it."""
+    root = Path(config.run.resume_from).expanduser()
+    files = sorted(p for p in root.rglob("*") if p.is_file() and not p.is_symlink())
+    if not files:
+        raise PackageError(f"{root} holds no resume state")
+    dest = workdir / "resume.age"
+    digest, _ = write_archive(root, files, recipient, dest, encryptor=d.encryptor)
+    step = int((root / "current_step.txt").read_text(encoding="utf-8").strip())
+    return dest, {"digest": digest, "step": step}
+
+
 def _survivors(client: RunpodClient, pod_ids: list[str]) -> list[str]:
     alive = []
     for pid in pod_ids:
@@ -292,7 +316,8 @@ def _survivors(client: RunpodClient, pod_ids: list[str]) -> list[str]:
 
 
 def _one_attempt(config: RemoteRunConfig, d: Deps, attempt: int, bundle: Bundle, archive: Path,
-                 envelope: str, identity: Path, dest: Path, workdir: Path) -> tuple[_Attempt, Pod | None, float]:
+                 envelope: str, identity: Path, dest: Path, workdir: Path,
+                 resume_archive: Path | None = None) -> tuple[_Attempt, Pod | None, float]:
     events = Events()
     pod: Pod | None = None
     watchdog: Watchdog | None = None
@@ -313,7 +338,7 @@ def _one_attempt(config: RemoteRunConfig, d: Deps, attempt: int, bundle: Bundle,
                 session, identity, dest.with_name(dest.name + ".checkpoints"), workdir, d.decryptor,
                 attempts=d.download_attempts, sleep=d.sleep, retry_seconds=d.poll_seconds, on_event=d.on_event)
         try:
-            code = _stage_and_run(session, config, bundle, archive, envelope, events, d, watchdog, fetcher)
+            code = _stage_and_run(session, config, bundle, archive, envelope, events, d, watchdog, fetcher, resume_archive)
         finally:
             if fetcher is not None:
                 fetcher.close()  # the announced checkpoints land before the final download starts
@@ -335,6 +360,14 @@ def _one_attempt(config: RemoteRunConfig, d: Deps, attempt: int, bundle: Bundle,
             if received is None and code == EXIT_OK:
                 name = "failed"
             out = _Attempt(name, events, received, notes=problems)
+            if received is not None and events.find("resume_sealed") is not None:
+                # Separate and not fatal: the LoRA is already safe here; this only enables continuing it.
+                resume_dir = dest.with_name(dest.name + ".resume")
+                got, resume_problems = _download_result(
+                    session, events, identity, resume_dir, config, d, workdir,
+                    event_name="resume_sealed", remote=jobmod.REMOTE_RESUME_SEALED, what="resume state")
+                out.resume = got
+                out.notes += [f"{p} (the LoRA itself is fine; this run cannot be continued)" for p in resume_problems]
             if received is None and events.find("sealed") is not None and d.manage_pods:
                 prompt = (f"The result of {config.run.name} could not be downloaded or verified. "
                           "Destroying the pod now would lose it. Destroy anyway?")

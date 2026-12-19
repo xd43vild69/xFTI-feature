@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
 
-from feature_pipeline.infrastructure.remote_output import SealedOutput, seal_outputs
+from feature_pipeline.infrastructure.remote_output import SealedOutput, seal_outputs, seal_resume_state
 from feature_pipeline.infrastructure.remote_package import (
     Decryptor,
     Encryptor,
@@ -67,6 +67,10 @@ class PodPaths:
     @property
     def archive(self) -> Path:
         return self.workdir / "in" / "dataset.age"
+
+    @property
+    def resume(self) -> Path:
+        return self.workdir / "in" / "resume.age"
 
     @property
     def identity(self) -> Path:
@@ -270,6 +274,15 @@ def run_job(
             raise PackageError("the dataset is not the one that was sent")
         _emit("dataset", files=len(manifest["files"]))  # type: ignore[arg-type]
 
+        resume = job.get("resume")
+        if resume:
+            # Before the long downloads: a state that is not the one that was sent should cost nothing.
+            phase("resume")
+            state = extract_archive(paths.resume, paths.identity, paths.out, decryptor=decryptor)
+            if manifest_digest(state) != resume["digest"]:
+                raise PackageError("the resume state is not the one that was sent")
+            _emit("resume", step=resume.get("step"), files=len(state["files"]))  # type: ignore[arg-type]
+
         repos = job["hf_repos"]
         stop_after = job.get("stop_after", "full")
         stage1 = precache_downloads(repos["base"], repos["nf4"])
@@ -335,6 +348,8 @@ def run_job(
         sealed = None
         try:
             sealed = _seal(env, paths, partial=not outcome["ok"] or bool(outcome["stopped_early"]), encryptor=encryptor)
+            if job.get("keep_resume_state"):
+                _seal_resume(env, paths, encryptor)
         finally:
             # Whatever sealing did, the key and the decrypted data go: this must not depend on it.
             _wipe(paths)
@@ -390,6 +405,18 @@ def _seal(env: Envelope, paths: PodPaths, *, partial: bool, encryptor: Encryptor
     (paths.sealed / "report.json").write_text(report.to_json(), encoding="utf-8")
     _emit("sealed", report=json.loads(report.to_json()))
     return report
+
+
+def _seal_resume(env: Envelope, paths: PodPaths, encryptor: Encryptor) -> None:
+    """A second, separate file: a result that downloads fine must not wait on the larger resume state."""
+    paths.sealed.mkdir(parents=True, exist_ok=True)
+    try:
+        report = seal_resume_state(paths.out, env.job["recipient"], paths.sealed / "resume.age", encryptor=encryptor)
+    except (PackageError, OSError) as e:
+        _emit("resume_seal_failed", reason=type(e).__name__)
+        return
+    if report is not None:
+        _emit("resume_sealed", report=json.loads(report.to_json()))
 
 
 def main() -> int:

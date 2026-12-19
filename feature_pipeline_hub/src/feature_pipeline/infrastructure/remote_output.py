@@ -33,6 +33,8 @@ from feature_pipeline.infrastructure.remote_package import (
 )
 
 RESULT_SUFFIXES = {".safetensors"}
+RESUME_DIR = "resume_checkpoint"
+RESUME_FILES = ("current_step.txt", "optimizer.pt")
 LOG_SUFFIXES = {".csv", ".log", ".txt"}
 
 
@@ -116,6 +118,29 @@ def seal_outputs(
         raise PackageError("the run left nothing to seal")
     if require_weights and not any(p.suffix.lower() in RESULT_SUFFIXES for p in files):
         raise PackageError("the run produced no LoRA weights to seal")
+    digest, _ = write_archive(output_dir, files, recipient, dest, encryptor=encryptor)
+    return SealedOutput(dest.name, dest.stat().st_size, sha256_file(dest), digest, len(files))
+
+
+def resume_state_files(output_dir: Path) -> list[Path]:
+    """What a later run needs to continue this one, or [] when the trainer left no complete state.
+
+    The trainer writes the adapter, then the optimizer, then `current_step.txt` last, so a state
+    without the step marker or the adapter is a save that did not finish and is not offered.
+    """
+    adapter = output_dir / RESUME_DIR
+    top = [output_dir / n for n in RESUME_FILES]
+    if not (adapter / "adapter_model.safetensors").is_file() or not (output_dir / "current_step.txt").is_file():
+        return []
+    inside = [p for p in adapter.iterdir() if p.is_file() and not p.is_symlink()]
+    return sorted([p for p in top if p.is_file() and not p.is_symlink()] + inside)
+
+
+def seal_resume_state(output_dir: Path, recipient: str, dest: Path, *,
+                      encryptor: Encryptor = age_encrypt) -> SealedOutput | None:
+    files = resume_state_files(output_dir)
+    if not files:
+        return None
     digest, _ = write_archive(output_dir, files, recipient, dest, encryptor=encryptor)
     return SealedOutput(dest.name, dest.stat().st_size, sha256_file(dest), digest, len(files))
 

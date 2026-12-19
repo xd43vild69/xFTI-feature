@@ -48,6 +48,9 @@ class RunSection(_Strict):
     # "precache" ends the run once the cache is built: no transformer download, no training. It
     # exists to validate network, environment and encryption cheaply, and only for smoke runs.
     stop_after: Literal["full", "precache"] = "full"
+    # A `<run>.resume` folder an earlier run left beside its result: continue that LoRA instead of
+    # starting at step 0. [training] total_steps must be higher than the step it stopped at.
+    resume_from: str = ""
 
     @field_validator("name")
     @classmethod
@@ -67,6 +70,8 @@ class OutputSection(_Strict):
     dir: str
     # Fetch each LoRA as the trainer writes it, not only the sealed result at the end.
     stream_checkpoints: bool = True
+    # Also bring back what a later run needs to continue this one (adapter, optimizer, step).
+    keep_resume_state: bool = True
 
 
 class CryptoSection(_Strict):

@@ -29,10 +29,18 @@ class Plan:
     max_cost_per_attempt: float
     download_gb: int
     stop_after: str
+    resume_bytes: int = 0
 
     @property
     def max_cost(self) -> float:
         return self.max_cost_per_attempt * self.max_attempts
+
+
+def _resume_bytes(config: RemoteRunConfig) -> int:
+    if not config.run.resume_from:
+        return 0
+    root = Path(config.run.resume_from).expanduser()
+    return sum(p.stat().st_size for p in root.rglob("*") if p.is_file()) if root.is_dir() else 0
 
 
 def build_plan(config: RemoteRunConfig) -> Plan:
@@ -47,6 +55,7 @@ def build_plan(config: RemoteRunConfig) -> Plan:
         max_attempts=r.max_attempts, max_cost_per_attempt=r.max_price_per_hour * r.max_runtime_hours,
         download_gb=PRECACHE_DOWNLOAD_GB_ESTIMATE if config.run.stop_after == "precache" else MODEL_DOWNLOAD_GB_ESTIMATE,
         stop_after=config.run.stop_after,
+        resume_bytes=_resume_bytes(config),
     )
 
 
@@ -54,6 +63,7 @@ def format_plan(plan: Plan) -> str:
     lines = [
         "Plan (nothing has been created):",
         f"  upload     {plan.images} images + {plan.captions} captions, {plan.upload_bytes / 1e6:.1f} MB, encrypted with a per-run age key",
+        *([f"  resume     continues an earlier LoRA: {plan.resume_bytes / 1e6:.1f} MB more to upload"] if plan.resume_bytes else []),
         f"  excluded   {', '.join(plan.excluded) if plan.excluded else 'nothing'}"
         + (f"; {plan.skipped_links} symlink(s) skipped" if plan.skipped_links else ""),
         f"  pod        {plan.pod_name}: {plan.gpu}, {plan.disk_gb} GB disk, Secure Cloud, SSH only",
