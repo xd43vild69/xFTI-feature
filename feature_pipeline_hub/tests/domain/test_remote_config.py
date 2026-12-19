@@ -63,3 +63,12 @@ def test_find_secrets_reports_kind_not_content():
     found = find_secrets("token = hf_" + "A" * 30 + "\nAGE-SECRET-KEY-1QQQ")
     assert found == ["age private key", "Hugging Face token"]
     assert find_secrets("nothing here") == []
+
+
+def test_network_gate_has_sane_defaults_and_bounds():
+    r = RunpodSection(max_price_per_hour=1, image="reg/x:1")
+    assert (r.min_download_mbps, r.max_download_fraction) == (200.0, 0.4)
+    with pytest.raises(ValidationError):
+        RunpodSection(max_price_per_hour=1, image="reg/x:1", max_download_fraction=0)
+    with pytest.raises(ValidationError):
+        RunpodSection(max_price_per_hour=1, image="reg/x:1", min_download_mbps=-1)

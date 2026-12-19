@@ -9,7 +9,8 @@ is placed in /dev/shm (RAM) and removed first thing in cleanup.
 Whatever happens, the last steps run: seal what exists to the user's public key, then wipe.
 A run that fails or hits the deadline still hands back its last checkpoint and its logs.
 
-Exit codes: 0 finished, 1 a phase failed, 2 bad input, 3 deadline reached.
+Exit codes: 0 finished, 1 a phase failed, 2 bad input, 3 deadline reached, 4 network too slow
+(measured before the large downloads, so the orchestrator can destroy the pod and retry).
 """
 
 from __future__ import annotations
@@ -37,8 +38,9 @@ from feature_pipeline.infrastructure.remote_package import (
     manifest_digest,
 )
 from feature_pipeline.pod.model_plan import Download, precache_downloads, train_downloads
+from feature_pipeline.pod.network_probe import ProbeError, ProbeReport, run_probe
 
-EXIT_OK, EXIT_FAILED, EXIT_BAD_INPUT, EXIT_DEADLINE = 0, 1, 2, 3
+EXIT_OK, EXIT_FAILED, EXIT_BAD_INPUT, EXIT_DEADLINE, EXIT_SLOW_NETWORK = 0, 1, 2, 3, 4
 INTERRUPT_GRACE_SECONDS = 180  # the trainer checkpoints on SIGINT; give it time to write
 POLL_SECONDS = 2.0
 
@@ -101,6 +103,12 @@ class WorkerResult:
 Downloader = Callable[[Download, Path, str], None]
 WorkerRunner = Callable[[Path, dict[str, Any], str, Path, Path, float], WorkerResult]
 Clock = Callable[[], float]
+Prober = Callable[[list[Download], str, float, float, float], ProbeReport]
+
+
+def default_prober(downloads: list[Download], token: str, min_mbps: float, max_fraction: float,
+                   seconds_left: float) -> ProbeReport:
+    return run_probe(downloads, token, min_mbps=min_mbps, max_fraction=max_fraction, seconds_left=seconds_left)
 
 
 # ── Input ────────────────────────────────────────────────────────────────────
@@ -193,6 +201,7 @@ def run_job(
     clock: Clock = time.monotonic,
     encryptor: Encryptor = age_encrypt,
     decryptor: Decryptor = age_decrypt,
+    prober: Prober = default_prober,
 ) -> int:
     job = env.job
     started = clock()
@@ -223,8 +232,20 @@ def run_job(
         _emit("dataset", files=len(manifest["files"]))  # type: ignore[arg-type]
 
         repos = job["hf_repos"]
+        stage1 = precache_downloads(repos["base"], repos["nf4"])
+        # Present in the job only when the user set a minimum; absent means "do not probe".
+        if "min_download_mbps" in job:
+            phase("probe")
+            probe = prober(stage1 + train_downloads(repos["base"], repos["nf4"]), env.hf_token,
+                           float(job["min_download_mbps"]), float(job.get("max_download_fraction", 0.5)), left())
+            _emit("probe", mbps=round(probe.mbps, 1), total_gb=round(probe.total_bytes / 1e9, 1),
+                  estimated_minutes=round(probe.estimated_seconds / 60), approximate=probe.approximate)
+            if not probe.ok:
+                _emit("failed", phase="probe", reason="slow_network", detail=probe.reason)
+                code = EXIT_SLOW_NETWORK
+                return code
         phase("download-precache")
-        for item in precache_downloads(repos["base"], repos["nf4"]):
+        for item in stage1:
             downloader(item, paths.model, env.hf_token)
 
         shared = {"model_id": str(paths.model), "dataset_path": str(paths.dataset), "cache_dir": str(paths.cache)}
@@ -250,7 +271,7 @@ def run_job(
     except _PhaseFailed as e:
         _emit("failed", phase=e.phase, exit_code=e.result.exit_code, timed_out=e.result.timed_out)
         code = EXIT_DEADLINE if e.result.timed_out else EXIT_FAILED
-    except (PackageError, OSError) as e:
+    except (PackageError, ProbeError, OSError) as e:
         _emit("failed", phase=outcome["phase"], reason=type(e).__name__)
         code = EXIT_FAILED
     finally:

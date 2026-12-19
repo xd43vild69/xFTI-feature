@@ -178,3 +178,47 @@ def test_envelope_validation_never_echoes_secrets():
             read_envelope(io.StringIO(bad))
         assert "TOPSECRET" not in str(e.value) and TOKEN not in str(e.value)
     assert EXIT_BAD_INPUT == 2
+
+
+def test_slow_network_exits_4_before_any_download_and_still_wipes(tmp_path, capsys):
+    from feature_pipeline.pod.network_probe import ProbeReport
+
+    env, paths = _setup(tmp_path)
+    env.job["min_download_mbps"] = 200
+    rec = Recorder()
+    slow = lambda *a: ProbeReport(40.0, 10**11, 20000.0, False, False, "40 Mbps is below the minimum of 200")  # noqa: E731
+    code = run_job(env, paths, Path("/w"), downloader=rec.download, runner=rec.run,
+                   encryptor=plain_encrypt, decryptor=plain_decrypt, prober=slow)
+    assert code == 4 and rec.downloads == [] and rec.runs == []
+    out = capsys.readouterr().out
+    assert "slow_network" in out and TOKEN not in out
+    assert not paths.identity.exists() and not paths.dataset.exists()
+
+
+def test_fast_network_continues_and_probes_the_whole_plan(tmp_path):
+    from feature_pipeline.pod.network_probe import ProbeReport
+
+    env, paths = _setup(tmp_path)
+    env.job["min_download_mbps"] = 200
+    seen = {}
+
+    def prober(downloads, token, min_mbps, fraction, left):
+        seen.update(n=len(downloads), token=token, min=min_mbps, fraction=fraction, left=left)
+        return ProbeReport(900.0, 10**11, 900.0, False, True)
+
+    rec = Recorder()
+    code = run_job(env, paths, Path("/w"), downloader=rec.download, runner=rec.run,
+                   encryptor=plain_encrypt, decryptor=plain_decrypt, prober=prober, clock=lambda: 0.0)
+    assert code == 0 and len(rec.downloads) == 4
+    assert seen == {"n": 4, "token": TOKEN, "min": 200.0, "fraction": 0.5, "left": 4 * 3600.0}
+
+
+def test_without_a_minimum_the_probe_is_skipped(tmp_path):
+    env, paths = _setup(tmp_path)
+
+    def boom(*a):
+        raise AssertionError("must not probe")
+
+    rec = Recorder()
+    assert run_job(env, paths, Path("/w"), downloader=rec.download, runner=rec.run,
+                   encryptor=plain_encrypt, decryptor=plain_decrypt, prober=boom) == 0

@@ -85,6 +85,10 @@ class RunpodSection(_Strict):
     max_runtime_hours: float = Field(default=4.0, gt=0, le=MAX_RUNTIME_HOURS_LIMIT)
     image: str
     api_key_env: str = "RUNPOD_API_KEY"
+    # Measured on the pod before the large downloads; below this (or if the projected
+    # download exceeds the fraction of the time limit) the pod is destroyed and nothing trains.
+    min_download_mbps: float = Field(default=200.0, ge=0)
+    max_download_fraction: float = Field(default=0.4, gt=0, le=1)
 
     @field_validator("image")
     @classmethod
