@@ -1,0 +1,19 @@
+# Direct dependencies of the LTX 2.3 workers (pre-cache and trainer), at the versions of the
+# local training venv that is known to work (read from `pip list` on 2026-12-18).
+#
+# torch and torchvision are NOT here: which build to use is decided by the test ladder
+# (see docs/REMOTE_TRAINING.md) and passed to bootstrap.sh as XFTI_TORCH_SPEC /
+# XFTI_TORCH_INDEX. Leave them empty to keep the ones the base image ships.
+#
+# For hash-checked installs, generate requirements.lock next to this file once the torch
+# decision is made; bootstrap.sh uses it in preference to this file:
+#   uv pip compile pod_runtime/requirements.txt --generate-hashes -o pod_runtime/requirements.lock
+accelerate==1.14.0
+bitsandbytes==0.49.2
+diffusers==0.39.0
+huggingface_hub==1.25.1
+numpy==2.4.4
+peft==0.19.1
+pillow==12.2.0
+safetensors==0.8.0
+transformers==5.14.1

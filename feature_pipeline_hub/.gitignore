@@ -77,3 +77,6 @@ data/hub_config.json
 hub_config.json
 !data/hub_config.example.json
 !hub_config.example.json
+
+# The pod's pinned dependencies are code, not data
+!pod_runtime/requirements.txt
