@@ -12,7 +12,9 @@ Cada afirmación dice si está **medida**, **verificada en código** o es **supu
 | CLI | `cli/remote.py` | `init` (asistente) y `validate [--offline]` |
 | Empaquetado | `infrastructure/remote_package.py` | Lista blanca (imágenes + captions), manifiesto con SHA-256, cifrado `age` en streaming, clave efímera por run |
 | Salida | `infrastructure/remote_output.py` | El pod sella a tu clave **pública**; local verifica tamaño/hash antes de descifrar y no deja nada si falla |
-| Pod | `pod/entrypoint.py`, `pod/model_plan.py`, `pod/network_probe.py` | Descifra, sondea red, descarga por etapas, precache, train, sella y borra siempre |
+| Pod | `pod/entrypoint.py`, `pod/model_plan.py`, `pod/network_probe.py`, `pod/env_report.py` | Informa y juzga el entorno, descifra, sondea red, descarga por etapas, precache, train, sella y borra siempre |
+| Código del pod | `infrastructure/remote_code_bundle.py` | Tar determinista de una lista blanca (~180 KB, 27 archivos) con su SHA-256 |
+| Arranque | `feature_pipeline_hub/pod_runtime/bootstrap.sh`, `requirements.txt` | Crea el venv e instala dependencias; todo lo que cambia entre pruebas es una variable |
 
 ```bash
 cd feature_pipeline_hub
@@ -23,9 +25,18 @@ uv run python -m feature_pipeline.cli.remote validate remote.toml
 ## Todavía NO existe
 
 - **Orquestador local**: crear el pod por API, subir el código y el dataset por SSH, enviar el envelope por stdin, descargar, llamar a `receive_output`, destruir el pod y confirmar por API. Los comandos `run` y `sweep` no están.
-- **Arranque mínimo del pod**: script que instala dependencias y lanza el entrypoint, y un archivo de dependencias con hashes.
-- **Informe de entorno del pod** (torch/CUDA, `sm_120`, Python, GPU, disco, `/dev/shm`).
+- **`requirements.lock` con hashes**: se genera cuando se decida el torch (`uv pip compile … --generate-hashes`); `bootstrap.sh` lo usa si existe.
 - **Borrado del text encoder tras el precache** y **sellado selectivo de checkpoints** (opciones de disco/descarga, ver abajo).
+
+## Cómo se arranca un pod (lo que hará el orquestador)
+
+1. `build_bundle()` → tar + SHA-256; se sube por SSH y se **comprueba el hash en el pod antes de extraer** a `/opt/xfti`.
+2. `bash /opt/xfti/pod_runtime/bootstrap.sh`, con las variables que toque probar:
+   `XFTI_TORCH_SPEC`, `XFTI_TORCH_INDEX` (vacías = usar el torch de la imagen), `XFTI_VENV`, `XFTI_REQUIREMENTS`.
+3. `XFTI_WORKER_PYTHON=/workspace/venv/bin/python PYTHONPATH=/opt/xfti/src python -m feature_pipeline.pod.entrypoint`, con el envelope por stdin.
+   Claves opcionales del job: `check_env`, `min_free_disk_gb`, `min_download_mbps`, `max_download_fraction`.
+
+Códigos de salida del entrypoint: 0 ok, 1 fallo, 2 entrada inválida, 3 plazo agotado, **4 red lenta, 5 entorno inservible** (4 y 5 se deciden antes de la descarga grande: destruir y reintentar en otro host).
 
 ## Decisiones tomadas
 
@@ -60,6 +71,14 @@ uv run python -m feature_pipeline.cli.remote validate remote.toml
 
 Las ruedas de PyTorch traen su propio CUDA: la versión de CUDA de la imagen base importa poco mientras el driver del host la soporte.
 
+## Hallazgos de la última sesión (medidos en esta máquina)
+
+- El informe de entorno se probó con el venv local y la 4070 Ti: `torch 2.14.1+cu126`, arquitecturas `sm_50…sm_90`, GPU `sm_89`, NF4 de `bitsandbytes` OK, 61,9 GB de RAM. Mostró un fallo de mi primera regla: una Ada (`sm_89`) usa los kernels `sm_86`; la regla correcta es *mismo major y minor ≤ GPU*, o PTX. **El mismo venv no sirve para la 5090**: `sm_120` necesita su propio cubin (major 12) y el build cu126 llega a `sm_90`.
+- `scripts/setup_training_runtime.sh` apunta por defecto a **cu128 con `torch>=2.9,<2.11`**; el venv actual acabó en **2.14.1+cu126**, que es su rama de reserva (cu126, `torch>=2.7.1`). Es decir, el intento cu128 no prosperó aquí por una razón que no sé. Conviene averiguarla antes del paso 2 de la escalera.
+- Los workers LTX 2.3 **no importan `sageattention`** (el script de setup lo instala, pero no lo usan). Importan torch, torchvision, diffusers, transformers, accelerate, peft, bitsandbytes, safetensors, numpy, pillow y huggingface_hub.
+- `workers/` contiene archivos `._*.py` de macOS (no son Python; no están en git). El bundle los excluye.
+- El trainer carga el transformer bf16 (38 GB) **en RAM** antes de reemplazarlo por el NF4: el informe avisa si el pod tiene menos de 48 GB de RAM.
+
 ## Abierto: se decide con las pruebas
 
 | Duda | Cómo se decide |
@@ -85,6 +104,9 @@ Las ruedas de PyTorch traen su propio CUDA: la versión de CUDA de la imagen bas
 | Repos de HF | `[huggingface] repos` |
 | Hiperparámetros y los flags de 12 GB | `[training]` (se valida con `LTX23TrainingConfig`) |
 | Qué se descarga en cada etapa | `pod/model_plan.py` (una función por etapa) |
+| Qué torch se instala, versión de dependencias | Variables de `bootstrap.sh` y `pod_runtime/requirements.txt` |
+| Qué código viaja al pod | `BUNDLE_SPEC` en `remote_code_bundle.py` (un test avisa si falta un import) |
+| Qué condiciones del entorno detienen el job | `pod/env_report.evaluate` |
 | Qué sale de tu máquina | `remote_package.list_dataset_files` y `[dataset] exclude` |
 | Qué vuelve del pod | `remote_output.select_output_files` (`RESULT_SUFFIXES`, `LOG_SUFFIXES`) |
 | Plazo y tiempo de gracia del entrenador | `[runpod] max_runtime_hours`; `INTERRUPT_GRACE_SECONDS` en `pod/entrypoint.py` |

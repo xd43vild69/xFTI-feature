@@ -1,0 +1,77 @@
+import json
+import subprocess
+from pathlib import Path
+
+from feature_pipeline.pod.env_report import MARKER, evaluate, gather_env
+
+GOOD = {"torch": "2.8.0", "torch_cuda": "12.8", "cuda_available": True, "capability": "120",
+        "arch_list": ["sm_80", "sm_90", "sm_120"], "bnb_nf4": "ok", "ram_gb": 120.0,
+        "disk_free_gb": 200.0, "shm_free_gb": 8.0}
+
+
+def _ids(problems, level):
+    return {p.id for p in problems if p.level == level}
+
+
+def test_a_good_environment_has_no_problems():
+    assert evaluate(GOOD, archive_bytes=50 * 10**6) == []
+
+
+def test_torch_without_kernels_for_the_gpu_is_a_failure_that_names_both_sides():
+    # cu126 builds stop at sm_90: the reason the local venv cannot be used on a 5090.
+    info = {**GOOD, "torch": "2.14.1+cu126", "torch_cuda": "12.6", "arch_list": ["sm_80", "sm_86", "sm_90"]}
+    problems = evaluate(info, archive_bytes=0)
+    assert _ids(problems, "fail") == {"arch"}
+    assert "sm_120" in problems[0].message and "2.14.1+cu126" in problems[0].message
+
+
+def test_an_ada_card_runs_on_sm86_kernels_but_blackwell_does_not_run_on_hopper_ones():
+    # Found by running the probe on the local 4070 Ti: its sm_89 is absent from the list.
+    ada = {**GOOD, "capability": "89", "arch_list": ["sm_80", "sm_86", "sm_90"]}
+    assert evaluate(ada, archive_bytes=0) == []
+    blackwell = {**GOOD, "capability": "120", "arch_list": ["sm_80", "sm_90", "sm_100"]}
+    assert _ids(evaluate(blackwell, archive_bytes=0), "fail") == {"arch"}
+
+
+def test_ptx_for_the_capability_counts_as_usable():
+    assert evaluate({**GOOD, "arch_list": ["sm_90", "compute_120"]}, archive_bytes=0) == []
+
+
+def test_no_torch_or_no_cuda_stops_at_once():
+    assert _ids(evaluate({"torch_error": "ModuleNotFoundError"}, archive_bytes=0), "fail") == {"torch"}
+    assert _ids(evaluate({**GOOD, "cuda_available": False}, archive_bytes=0), "fail") == {"cuda"}
+
+
+def test_nf4_kernel_error_is_a_failure():
+    info = {**GOOD, "bnb_nf4": "error: RuntimeError: CUDA Setup failed"}
+    assert _ids(evaluate(info, archive_bytes=0), "fail") == {"bitsandbytes"}
+
+
+def test_shm_too_small_for_the_dataset_fails():
+    assert _ids(evaluate({**GOOD, "shm_free_gb": 0.05}, archive_bytes=10**8), "fail") == {"shm"}
+
+
+def test_disk_minimum_is_only_enforced_when_asked():
+    assert evaluate({**GOOD, "disk_free_gb": 50}, archive_bytes=0) == []
+    assert _ids(evaluate({**GOOD, "disk_free_gb": 50}, archive_bytes=0, min_free_disk_gb=150), "fail") == {"disk"}
+
+
+def test_low_ram_is_a_warning_not_a_failure():
+    assert _ids(evaluate({**GOOD, "ram_gb": 32.0}, archive_bytes=0), "warn") == {"ram"}
+
+
+def test_gather_parses_the_probe_and_adds_host_numbers(tmp_path):
+    payload = {"torch": "2.8.0", "cuda_available": True}
+    run = lambda *a, **k: subprocess.CompletedProcess(a, 0, f"noise\n{MARKER}{json.dumps(payload)}\n", "")  # noqa: E731
+    info = gather_env(tmp_path, tmp_path / "shm", python="py", run=run)
+    assert info["torch"] == "2.8.0" and info["disk_free_gb"] > 0 and "shm_free_gb" in info
+
+
+def test_gather_reports_a_broken_probe_instead_of_raising(tmp_path):
+    silent = lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "boom")  # noqa: E731
+    assert "torch_error" in gather_env(tmp_path, tmp_path / "shm", python="py", run=silent)
+
+    def missing(*a, **k):
+        raise FileNotFoundError
+
+    assert gather_env(tmp_path, tmp_path / "shm", python="py", run=missing)["torch_error"] == "probe failed"

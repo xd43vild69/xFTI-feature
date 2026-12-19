@@ -10,7 +10,8 @@ Whatever happens, the last steps run: seal what exists to the user's public key,
 A run that fails or hits the deadline still hands back its last checkpoint and its logs.
 
 Exit codes: 0 finished, 1 a phase failed, 2 bad input, 3 deadline reached, 4 network too slow
-(measured before the large downloads, so the orchestrator can destroy the pod and retry).
+(measured before the large downloads, so the orchestrator can destroy the pod and retry),
+5 environment cannot run the job (e.g. torch has no kernels for this GPU; same remedy).
 """
 
 from __future__ import annotations
@@ -37,10 +38,11 @@ from feature_pipeline.infrastructure.remote_package import (
     extract_archive,
     manifest_digest,
 )
+from feature_pipeline.pod.env_report import evaluate, gather_env
 from feature_pipeline.pod.model_plan import Download, precache_downloads, train_downloads
 from feature_pipeline.pod.network_probe import ProbeError, ProbeReport, run_probe
 
-EXIT_OK, EXIT_FAILED, EXIT_BAD_INPUT, EXIT_DEADLINE, EXIT_SLOW_NETWORK = 0, 1, 2, 3, 4
+EXIT_OK, EXIT_FAILED, EXIT_BAD_INPUT, EXIT_DEADLINE, EXIT_SLOW_NETWORK, EXIT_BAD_ENV = 0, 1, 2, 3, 4, 5
 INTERRUPT_GRACE_SECONDS = 180  # the trainer checkpoints on SIGINT; give it time to write
 POLL_SECONDS = 2.0
 
@@ -104,6 +106,11 @@ Downloader = Callable[[Download, Path, str], None]
 WorkerRunner = Callable[[Path, dict[str, Any], str, Path, Path, float], WorkerResult]
 Clock = Callable[[], float]
 Prober = Callable[[list[Download], str, float, float, float], ProbeReport]
+EnvGatherer = Callable[[PodPaths], dict[str, Any]]
+
+
+def default_env_gatherer(paths: PodPaths) -> dict[str, Any]:
+    return gather_env(paths.workdir, paths.shm)
 
 
 def default_prober(downloads: list[Download], token: str, min_mbps: float, max_fraction: float,
@@ -202,6 +209,7 @@ def run_job(
     encryptor: Encryptor = age_encrypt,
     decryptor: Decryptor = age_decrypt,
     prober: Prober = default_prober,
+    env_gatherer: EnvGatherer = default_env_gatherer,
 ) -> int:
     job = env.job
     started = clock()
@@ -224,6 +232,18 @@ def run_job(
     try:
         paths.identity.write_text(env.identity, encoding="utf-8")
         paths.identity.chmod(0o600)
+
+        # Present in the job when the orchestrator wants the environment judged and reported.
+        if job.get("check_env"):
+            phase("env")
+            info = env_gatherer(paths)
+            problems = evaluate(info, archive_bytes=paths.archive.stat().st_size if paths.archive.is_file() else 0,
+                                min_free_disk_gb=float(job.get("min_free_disk_gb", 0)))
+            _emit("env", **info, problems=[{"level": p.level, "id": p.id, "message": p.message} for p in problems])
+            if any(p.level == "fail" for p in problems):
+                _emit("failed", phase="env", reason="environment")
+                code = EXIT_BAD_ENV
+                return code
 
         phase("decrypt")
         manifest = extract_archive(paths.archive, paths.identity, paths.dataset, decryptor=decryptor)

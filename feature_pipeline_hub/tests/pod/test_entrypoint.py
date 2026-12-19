@@ -222,3 +222,39 @@ def test_without_a_minimum_the_probe_is_skipped(tmp_path):
     rec = Recorder()
     assert run_job(env, paths, Path("/w"), downloader=rec.download, runner=rec.run,
                    encryptor=plain_encrypt, decryptor=plain_decrypt, prober=boom) == 0
+
+
+def test_environment_that_cannot_run_the_job_exits_5_before_decrypting(tmp_path, capsys):
+    env, paths = _setup(tmp_path)
+    env.job["check_env"] = True
+    bad = {"torch": "2.14.1+cu126", "torch_cuda": "12.6", "cuda_available": True, "capability": "120",
+           "arch_list": ["sm_90"], "bnb_nf4": "ok", "shm_free_gb": 5.0}
+    rec = Recorder()
+    code = run_job(env, paths, Path("/w"), downloader=rec.download, runner=rec.run,
+                   encryptor=plain_encrypt, decryptor=plain_decrypt, env_gatherer=lambda p: bad)
+    assert code == 5 and rec.downloads == [] and not paths.dataset.exists()
+    out = capsys.readouterr().out
+    assert '"event": "env"' in out and "sm_120" in out and TOKEN not in out
+
+
+def test_a_good_environment_is_reported_and_the_job_continues(tmp_path, capsys):
+    env, paths = _setup(tmp_path)
+    env.job["check_env"] = True
+    good = {"torch": "2.8.0", "cuda_available": True, "capability": "120", "arch_list": ["sm_120"],
+            "bnb_nf4": "ok", "shm_free_gb": 5.0, "ram_gb": 128.0}
+    rec = Recorder()
+    code = run_job(env, paths, Path("/w"), downloader=rec.download, runner=rec.run,
+                   encryptor=plain_encrypt, decryptor=plain_decrypt, env_gatherer=lambda p: good)
+    assert code == 0
+    assert '"problems": []' in capsys.readouterr().out
+
+
+def test_without_check_env_the_environment_is_not_probed(tmp_path):
+    env, paths = _setup(tmp_path)
+
+    def boom(p):
+        raise AssertionError("must not probe")
+
+    rec = Recorder()
+    assert run_job(env, paths, Path("/w"), downloader=rec.download, runner=rec.run,
+                   encryptor=plain_encrypt, decryptor=plain_decrypt, env_gatherer=boom) == 0
