@@ -111,17 +111,21 @@ def parse_event_line(line: str) -> dict[str, object] | None:
     """The pod's JSON event in one line of its output, or None.
 
     Progress bars write with carriage returns and no newline, so the next event can arrive with
-    that residue glued in front of it; the event is found by where it starts, not by the line's first
-    character. Anything that is not an event is ignored: it may be a download's chatter.
+    that residue glued in front of it. The pod writes its events with sorted keys, so "event" is not
+    always the first one (`{"bnb_nf4": ..., "event": "env"}`): the event is whichever JSON object in
+    the line has an "event" key, wherever it starts. Anything else is ignored: it may be download chatter.
     """
-    start = line.find('{"event"')
-    if start < 0:
-        return None
-    try:
-        event = json.loads(line[start:].strip())
-    except ValueError:
-        return None
-    return event if isinstance(event, dict) else None
+    decoder = json.JSONDecoder()
+    start = line.find("{")
+    while start >= 0:
+        try:
+            value, _end = decoder.raw_decode(line, start)
+        except ValueError:
+            value = None
+        if isinstance(value, dict) and "event" in value:
+            return value
+        start = line.find("{", start + 1)
+    return None
 
 
 def _wait_ready(client: RunpodClient, pod: Pod, d: Deps) -> Pod:

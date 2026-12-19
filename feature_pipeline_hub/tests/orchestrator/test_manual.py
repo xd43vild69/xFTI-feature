@@ -164,6 +164,21 @@ def test_an_event_is_found_even_with_a_progress_bar_glued_in_front(line, name):
     assert parse_event_line(line)["event"] == name  # type: ignore[index]
 
 
+@pytest.mark.parametrize("name,fields", [
+    ("env", {"gpu": "x", "bnb_nf4": "ok", "problems": [{"level": "warn"}]}),
+    ("probe", {"mbps": 100.0, "bytes": 5}),
+    ("stopped", {"after": "precache"}),
+])
+def test_events_whose_keys_sort_before_event_are_found_as_the_pod_really_writes_them(name, fields):
+    # The pod dumps with sort_keys=True: for these, "event" is not the first key of the object.
+    import json
+
+    line = json.dumps({"event": name, **fields}, sort_keys=True)
+    assert not line.startswith('{"event"')
+    assert parse_event_line(line)["event"] == name  # type: ignore[index]
+    assert parse_event_line("\r 42%|████| 1/2\r" + line)["event"] == name  # type: ignore[index]
+
+
 @pytest.mark.parametrize("line", ["", "plain text", "{not json", '{"event": broken', '["event"]', "100%|███| 3/3"])
 def test_output_that_is_not_an_event_is_ignored(line):
     assert parse_event_line(line) is None
