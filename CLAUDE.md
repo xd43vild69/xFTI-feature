@@ -2,6 +2,10 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Git: no commits until the user says so
+
+**Never run `git commit` (or amend, cherry-pick, or anything else that creates a commit) unless the user has explicitly told you to commit in this conversation.** Making a change, passing the tests, or finishing a step is not permission. Leave the work uncommitted in the working tree and say what is pending; the user decides when it is committed. A commit the user asked for earlier does not authorize later ones: ask each time.
+
 ## Commands
 
 All commands run from `feature_pipeline_hub/` (the actual project root; the repo root only holds the worktree/README wrapper):
