@@ -158,7 +158,8 @@ def check_environment(config: RemoteRunConfig, env: dict[str, str]) -> list[Chec
             out.append(ok(f"env.{name}", "local", f"{name} is set"))
         else:
             out.append(fail(f"env.{name}", "local", f"{name} is not set",
-                            f"export {name}=... in this shell (it is never stored in the config)"))
+                            f"run `python -m feature_pipeline.cli.remote secrets set {name}` to keep it on this machine, "
+                            f"or export {name}=... in this shell (it is never stored in the config)"))
     return out
 
 

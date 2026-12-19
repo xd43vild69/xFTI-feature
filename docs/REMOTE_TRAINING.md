@@ -41,6 +41,10 @@ Invariantes que los tests fijan: el pod se destruye por cualquier camino y "dest
 
 Sin `--advanced`: nombre `run-AAAAMMDD-HHMM` (único), modo `smoke` (con `stop_after = "precache"` y disco de 100 GB; con `--full`, 200 GB y entrenamiento completo), imagen `runpod/pytorch:3.1.0-cu1281-torch280-ubuntu2404`, **8 h** y tope de **$0,50/h** en smoke (**$1,50/h** en full, provisionales), variables `RUNPOD_API_KEY` y `HF_TOKEN`, clave `age` en `~/.age/key.txt` (se crea si falta) y la primera clave SSH que exista de `~/.ssh/id_ed25519`, `~/.ssh/id_runpod`. Las carpetas y claves usadas se guardan, como rutas y nunca secretos, en `~/.xfti/defaults.toml` (fuera del repositorio). Las constantes están al inicio de `application/remote_init.py`. Ojo: con 8 h y 2 intentos, el techo de coste es precio × 8 × 2; `dry-run` lo muestra.
 
+## Dónde viven los tokens (HF y RunPod)
+
+Nunca en `remote.toml` (ahí solo va el **nombre** de la variable) ni en el repositorio. Para no teclearlos en cada corrida: `~/.xfti/secrets.toml`, en una carpeta 0700 y con el archivo 0600 (`infrastructure/remote_secrets.py`). Orden de búsqueda: **variable de entorno** (sobrescribe) → **archivo** → **preguntar** en la terminal, sin mostrarlo, y ofrecer guardarlo. Un archivo legible por otros usuarios se **rechaza** (con la orden `chmod 600`) en vez de confiar en él o arreglarlo en silencio. Ningún mensaje, log ni registro de auditoría contiene el valor. Comandos: `secrets set NAME`, `secrets list` (solo nombres), `secrets forget NAME`. Es texto plano en tu disco: protege de verlo en el historial o en el repo, no de un programa malicioso que ya corra como tú, así que el token de Hugging Face debe ser de **solo lectura**.
+
 ## Modo smoke: parar tras el precache
 
 `[run] mode = "smoke"` + `stop_after = "precache"` valida red, entorno y cifrado sin bajar el transformer ni entrenar: la descarga pasa de ~107 GB a **~64 GB** (base sin transformer: 63,3 GB, medido). El pod sella solo los logs (sin LoRA), borra todo y termina con código 0.
