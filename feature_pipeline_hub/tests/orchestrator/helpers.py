@@ -32,7 +32,7 @@ def plain_decrypt(identity_path, archive):
         yield f
 
 
-def make_config(tmp: Path, **runpod) -> RemoteRunConfig:
+def make_config(tmp: Path, stop_after: str = "full", **runpod) -> RemoteRunConfig:
     data = tmp / "data"
     data.mkdir(exist_ok=True)
     (data / "a.png").write_bytes(b"SECRET-PIXELS")
@@ -43,7 +43,7 @@ def make_config(tmp: Path, **runpod) -> RemoteRunConfig:
     ident.write_text("AGE-SECRET-KEY-1USERKEY\n")
     ident.chmod(0o600)
     return RemoteRunConfig.model_validate({
-        "run": {"name": "t-001"},
+        "run": {"name": "t-001", "stop_after": stop_after},
         "dataset": {"path": str(data)},
         "output": {"dir": str(out)},
         "crypto": {"age_identity": str(ident), "age_recipient": RECIPIENT},

@@ -33,9 +33,9 @@ def test_runtime_cap_has_a_ceiling():
         RunpodSection(max_price_per_hour=1, image="reg/x:1", max_runtime_hours=48)
 
 
-def test_disk_below_150_gb_is_rejected():
+def test_disk_below_the_precache_floor_is_rejected_whatever_the_run():
     with pytest.raises(ValidationError):
-        RunpodSection(max_price_per_hour=1, image="reg/x:1", container_disk_gb=100)
+        RunpodSection(max_price_per_hour=1, image="reg/x:1", container_disk_gb=80)
 
 
 def test_env_field_rejects_a_pasted_token():
@@ -72,3 +72,41 @@ def test_network_gate_has_sane_defaults_and_bounds():
         RunpodSection(max_price_per_hour=1, image="reg/x:1", max_download_fraction=0)
     with pytest.raises(ValidationError):
         RunpodSection(max_price_per_hour=1, image="reg/x:1", min_download_mbps=-1)
+
+
+def _config(**over):
+    from feature_pipeline.domain.remote_config import RemoteRunConfig
+
+    data = {
+        "run": {"name": "t-001", "mode": "smoke"},
+        "dataset": {"path": "/d"}, "output": {"dir": "/o"},
+        "crypto": {"age_identity": "/i", "age_recipient": RECIPIENT},
+        "runpod": {"max_price_per_hour": 1, "image": "reg/x:1.0.0", "container_disk_gb": 200},
+        "ssh": {"private_key": "/k"},
+    }
+    for section, values in over.items():
+        data[section] = {**data[section], **values}
+    return RemoteRunConfig.model_validate(data)
+
+
+def test_a_run_that_trains_needs_150_gb():
+    for disk in (89, 100, 149):
+        with pytest.raises(ValidationError):
+            _config(runpod={"container_disk_gb": disk})
+    assert _config(runpod={"container_disk_gb": 150}).runpod.container_disk_gb == 150
+
+
+def test_stopping_after_the_precache_allows_a_smaller_disk_but_not_below_90():
+    cfg = _config(run={"stop_after": "precache"}, runpod={"container_disk_gb": 100})
+    assert cfg.run.stop_after == "precache" and cfg.runpod.container_disk_gb == 100
+    with pytest.raises(ValidationError):
+        _config(run={"stop_after": "precache"}, runpod={"container_disk_gb": 89})
+
+
+def test_a_real_run_cannot_stop_early():
+    with pytest.raises(ValidationError, match="smoke"):
+        _config(run={"mode": "full", "stop_after": "precache"})
+
+
+def test_stop_after_defaults_to_the_whole_run():
+    assert _config().run.stop_after == "full"

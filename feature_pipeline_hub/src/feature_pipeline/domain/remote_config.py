@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # Names, not values: a pasted token fails this long before it could be stored anywhere.
 _ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]*$")
@@ -27,6 +27,9 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 MAX_RUNTIME_HOURS_LIMIT = 12.0
 MIN_CONTAINER_DISK_GB = 150
+# A run that stops after the pre-cache never downloads the transformer: the base model without it
+# is 63.3 GB, plus the cache. Measured, not guessed; see docs/REMOTE_TRAINING.md.
+MIN_PRECACHE_DISK_GB = 90
 
 
 def find_secrets(text: str) -> list[str]:
@@ -42,6 +45,9 @@ class RunSection(_Strict):
     name: str
     # "smoke" is the short validation run: few steps, and a dataset with no real data.
     mode: Literal["smoke", "full"] = "smoke"
+    # "precache" ends the run once the cache is built: no transformer download, no training. It
+    # exists to validate network, environment and encryption cheaply, and only for smoke runs.
+    stop_after: Literal["full", "precache"] = "full"
 
     @field_validator("name")
     @classmethod
@@ -80,7 +86,7 @@ class RunpodSection(_Strict):
     # Only Secure Cloud is accepted; the type exists so a Community value fails loudly.
     cloud: Literal["secure"] = "secure"
     gpu: str = "NVIDIA GeForce RTX 5090"
-    container_disk_gb: int = Field(default=200, ge=MIN_CONTAINER_DISK_GB, le=2000)
+    container_disk_gb: int = Field(default=200, ge=MIN_PRECACHE_DISK_GB, le=2000)
     max_price_per_hour: float = Field(gt=0)
     max_runtime_hours: float = Field(default=4.0, gt=0, le=MAX_RUNTIME_HOURS_LIMIT)
     image: str
@@ -89,6 +95,10 @@ class RunpodSection(_Strict):
     # download exceeds the fraction of the time limit) the pod is destroyed and nothing trains.
     min_download_mbps: float = Field(default=200.0, ge=0)
     max_download_fraction: float = Field(default=0.4, gt=0, le=1)
+    # The trainer loads the 38 GB bf16 transformer into RAM before swapping in the NF4 weights. A pod
+    # below this is rejected BEFORE the ~107 GB download (not after hours of it) in a run that trains.
+    # A run that stops after the pre-cache does not apply it: how much that stage needs is unmeasured.
+    min_ram_gb: float = Field(default=48.0, ge=0)
     # How many pods to try when one is rejected (slow network or unusable environment).
     max_attempts: int = Field(default=2, ge=1, le=5)
     # What bootstrap.sh installs for torch. Empty keeps the base image's torch; the test
@@ -161,3 +171,13 @@ class RemoteRunConfig(_Strict):
     # Validated against LTX23TrainingConfig by the application layer; kept as a plain
     # mapping here because the domain does not import from application.
     training: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _phases_and_disk(self) -> "RemoteRunConfig":
+        if self.run.stop_after != "full" and self.run.mode != "smoke":
+            raise ValueError("stop_after is only for smoke runs: a real run must go all the way through")
+        if self.run.stop_after == "full" and self.runpod.container_disk_gb < MIN_CONTAINER_DISK_GB:
+            raise ValueError(
+                f"container_disk_gb must be at least {MIN_CONTAINER_DISK_GB} for a run that trains "
+                f"(at least {MIN_PRECACHE_DISK_GB} with stop_after = \"precache\")")
+        return self

@@ -161,7 +161,8 @@ def _runs_on(capability: str, arch_list: list[str]) -> bool:
     return False
 
 
-def evaluate(info: dict[str, Any], *, archive_bytes: int, min_free_disk_gb: float = 0) -> list[Problem]:
+def evaluate(info: dict[str, Any], *, archive_bytes: int, min_free_disk_gb: float = 0,
+             min_ram_gb: float = 0) -> list[Problem]:
     """What in `info` would stop the job (fail) or deserves a look (warn)."""
     out: list[Problem] = []
     if "torch_error" in info:
@@ -183,6 +184,9 @@ def evaluate(info: dict[str, Any], *, archive_bytes: int, min_free_disk_gb: floa
     if min_free_disk_gb and float(info.get("disk_free_gb", 0)) < min_free_disk_gb:
         out.append(Problem("fail", "disk", f"{info.get('disk_free_gb')} GB free, {min_free_disk_gb:g} GB needed"))
     ram = info.get("ram_gb")
-    if isinstance(ram, (int, float)) and ram < MIN_RAM_GB_WARN:
+    if isinstance(ram, (int, float)) and min_ram_gb and ram < min_ram_gb:
+        out.append(Problem("fail", "ram", f"{ram} GB of RAM and this run needs {min_ram_gb:g} GB to load the transformer; "
+                                          "better to find out before the download than after it"))
+    elif isinstance(ram, (int, float)) and ram < MIN_RAM_GB_WARN:
         out.append(Problem("warn", "ram", f"{ram} GB of RAM; loading the transformer may need ~{MIN_RAM_GB_WARN} GB"))
     return out

@@ -23,7 +23,13 @@ REMOTE_ARCHIVE = f"{REMOTE_ARCHIVE_DIR}/dataset.age"
 REMOTE_VENV = "/workspace/venv"
 REMOTE_SEALED = "/workspace/sealed/result.age"
 MIN_FREE_DISK_FRACTION = 0.7
-WATCHDOG_MARGIN_SECONDS = 300  # past the pod's own limit: the local timer is the last resort
+# The local timer is the last resort, so it must not fire before the pod has had its own limit,
+# the trainer's checkpoint grace (180 s) and time to seal and for us to download. It starts from
+# pod creation but is re-armed when the entrypoint starts, because provisioning, upload and
+# bootstrap would otherwise eat the margin and destroy a pod that is still sealing its result.
+WATCHDOG_SETUP_SECONDS = 1800  # upload + bootstrap, on top of the time the pod may take to become ready
+WATCHDOG_MARGIN_SECONDS = 1800  # after the pod's own limit: trainer grace + seal + download
+WATCHDOG_DOWNLOAD_SECONDS = 1800  # once the entrypoint has returned: the window to fetch the result
 
 _PATH_KEYS = ("model_id", "dataset_path", "cache_dir", "output_dir")
 
@@ -67,8 +73,10 @@ def build_job(config: RemoteRunConfig, dataset_digest: str) -> dict[str, Any]:
         "hf_repos": {"base": base, "nf4": nf4},
         "precache": precache,
         "train": train,
+        "stop_after": config.run.stop_after,
         "check_env": True,
         # The disk we pay for should be mostly free on arrival; a pod that is not is a bad host.
+        "min_ram_gb": config.runpod.min_ram_gb if config.run.stop_after == "full" else 0,
         "min_free_disk_gb": round(config.runpod.container_disk_gb * MIN_FREE_DISK_FRACTION, 1),
         "min_download_mbps": config.runpod.min_download_mbps,
         "max_download_fraction": config.runpod.max_download_fraction,

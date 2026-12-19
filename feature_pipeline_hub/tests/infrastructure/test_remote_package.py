@@ -181,3 +181,33 @@ def test_real_age_roundtrip(tmp_path):
     assert b"PIXELDATA" not in result.archive.read_bytes()
     extract_archive(result.archive, identity, tmp_path / "pod")
     assert (tmp_path / "pod" / "a.png").read_bytes() == (root / "a.png").read_bytes()
+
+
+def test_a_member_larger_than_the_manifest_says_is_refused_before_it_is_written(tmp_path):
+    import io
+    import json
+    import tarfile
+    from contextlib import contextmanager
+
+    from feature_pipeline.infrastructure.remote_package import MANIFEST_NAME, PackageError, extract_archive
+
+    manifest = {"version": 1, "files": [{"path": "a.png", "size": 3, "sha256": "0" * 64}]}
+    raw = json.dumps(manifest).encode()
+    archive = tmp_path / "x.tar"
+    with tarfile.open(archive, "w") as tar:
+        info = tarfile.TarInfo(MANIFEST_NAME)
+        info.size = len(raw)
+        tar.addfile(info, io.BytesIO(raw))
+        big = tarfile.TarInfo("a.png")
+        big.size = 5_000_000
+        tar.addfile(big, io.BytesIO(b"x" * 5_000_000))
+
+    @contextmanager
+    def plain(identity, path):
+        with path.open("rb") as f:
+            yield f
+
+    dest = tmp_path / "out"
+    with pytest.raises(PackageError, match="size"):
+        extract_archive(archive, tmp_path / "id", dest, decryptor=plain)
+    assert not (dest / "a.png").exists()

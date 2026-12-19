@@ -144,3 +144,78 @@ def test_the_staging_folder_with_the_encrypted_dataset_is_removed(tmp_path, monk
     monkeypatch.setattr(tempfile, "mkdtemp", lambda *a, **k: made.append(real(*a, **k)) or made[-1])
     _run(tmp_path)
     assert made and not any(os.path.exists(p) for p in made)
+
+
+def test_a_run_that_stops_after_the_precache_ends_ok_without_a_lora_and_destroys_the_pod(tmp_path):
+    cfg = make_config(tmp_path, stop_after="precache", container_disk_gb=100)
+    client = FakeRunpod()
+    deps, _ = make_deps(tmp_path, client)
+    result = execute_run(cfg, deps)
+    assert result.ok and result.destruction_confirmed and client.pods == {}
+    assert result.received is not None
+    assert not any(n.endswith(".safetensors") for n in result.received.files)
+    assert "precache.log" in result.received.files
+
+
+# ── regressions found in review ─────────────────────────────────────────────
+
+
+def test_a_destination_that_already_holds_a_result_stops_the_run_before_any_pod_exists(tmp_path):
+    cfg = make_config(tmp_path)
+    dest = Path(cfg.output.dir) / cfg.run.name
+    dest.mkdir()
+    (dest / "old.safetensors").write_bytes(b"previous run")
+    client = FakeRunpod()
+    deps, _ = make_deps(tmp_path, client)
+    with pytest.raises(OrchestrationError, match="already holds"):
+        execute_run(cfg, deps)
+    assert client.specs == [] and (dest / "old.safetensors").read_bytes() == b"previous run"
+
+
+def test_the_watchdog_is_rearmed_when_the_entrypoint_starts_so_setup_time_cannot_eat_the_limit(tmp_path, monkeypatch):
+    from feature_pipeline.orchestrator import run as runmod
+
+    calls: list[tuple[str, float]] = []
+
+    class Spy:
+        def __init__(self, client, pod_id, seconds, *, poll_seconds=5.0):
+            calls.append(("start", seconds))
+
+        def start(self):
+            return self
+
+        def rearm(self, seconds):
+            calls.append(("rearm", seconds))
+
+        def cancel(self):
+            calls.append(("cancel", 0.0))
+
+    monkeypatch.setattr(runmod, "Watchdog", Spy)
+    cfg = make_config(tmp_path, max_runtime_hours=2)
+    deps, _ = make_deps(tmp_path, FakeRunpod())
+    assert execute_run(cfg, deps).ok
+
+    kinds = [k for k, _ in calls]
+    assert kinds == ["start", "rearm", "rearm", "cancel"]
+    limit = 2 * 3600
+    assert calls[1][1] >= limit + 180 + 600  # the pod's own limit + trainer grace + room to seal and download
+    assert calls[2][1] < calls[1][1]  # after the entrypoint, only a window to download
+    assert calls[0][1] > 900  # setup is allowed to take at least the ready timeout
+
+
+def test_a_kept_pod_says_what_it_costs_while_it_waits(tmp_path):
+    kept, client, _, _ = _run(tmp_path, Behavior(download_fails_for=99))
+    assert kept.outcome == "pod_kept" and any("$" in n and "/hour" in n for n in kept.notes)
+
+
+def test_a_failed_bootstrap_reports_the_last_lines_it_printed(tmp_path):
+    result, client, sessions, _ = _run(tmp_path, Behavior(bootstrap_exit=1))
+    assert result.outcome == "error" and client.pods == {}
+    assert any("bootstrap failed (exit 1)" in n for n in result.notes)
+
+
+def test_download_on_failure_off_leaves_the_partial_result_on_the_pod(tmp_path):
+    behavior = Behavior(train_exit=1)
+    result, client, _, _ = _run(tmp_path, behavior, safety={"download_on_failure": False})
+    assert result.outcome == "failed" and result.received is None and behavior.downloads == 0
+    assert client.pods == {} and any("download_on_failure" in n for n in result.notes)

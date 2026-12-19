@@ -18,6 +18,7 @@ import json
 import shutil
 import tempfile
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -120,7 +121,7 @@ def _remote(session: RemoteSession, command: str, what: str, *, stdin_text: str 
 
 
 def _stage_and_run(session: RemoteSession, config: RemoteRunConfig, bundle: Bundle, archive: Path,
-                   envelope: str, events: Events, d: Deps) -> int:
+                   envelope: str, events: Events, d: Deps, watchdog: Watchdog) -> int:
     _remote(session, jobmod.prepare_command(), "preparing the pod")
     session.upload(bundle.path, jobmod.REMOTE_BUNDLE)
 
@@ -131,7 +132,12 @@ def _stage_and_run(session: RemoteSession, config: RemoteRunConfig, bundle: Bund
     _remote(session, jobmod.extract_command(), "extracting the code bundle")
 
     session.upload(archive, jobmod.REMOTE_ARCHIVE)
-    _remote(session, jobmod.bootstrap_command(config), "bootstrap")
+    # No secret is on the pod yet, so its output (apt, pip) is safe to keep: without it a failed
+    # bootstrap says only "exit 1" and the only way to learn why is to pay for another pod.
+    tail: deque[str] = deque(maxlen=15)
+    code = session.run(jobmod.bootstrap_command(config), stdin_text=None, on_line=tail.append)
+    if code != 0:
+        raise OrchestrationError(f"bootstrap failed (exit {code}); last output: " + " | ".join(tail))
 
     def on_line(line: str) -> None:
         line = line.strip()
@@ -145,7 +151,11 @@ def _stage_and_run(session: RemoteSession, config: RemoteRunConfig, bundle: Bund
             events.lines.append(event)
             d.on_event(event)
 
-    return session.run(jobmod.entrypoint_command(), stdin_text=envelope, on_line=on_line)
+    # The pod's own limit starts now, not at creation: move the local timer with it.
+    watchdog.rearm(config.runpod.max_runtime_hours * 3600 + jobmod.WATCHDOG_MARGIN_SECONDS)
+    code = session.run(jobmod.entrypoint_command(), stdin_text=envelope, on_line=on_line)
+    watchdog.rearm(jobmod.WATCHDOG_DOWNLOAD_SECONDS)
+    return code
 
 
 def _download_result(session: RemoteSession, events: Events, identity: Path, dest: Path,
@@ -174,6 +184,12 @@ def execute_run(config: RemoteRunConfig, d: Deps) -> RunResult:
     token = d.env.get(config.huggingface.token_env, "").strip()
     if not token:
         raise OrchestrationError(f"{config.huggingface.token_env} is not set")
+
+    # Refuse now, not after hours of GPU time: receive_output will not mix a result into a used folder.
+    dest_check = Path(config.output.dir).expanduser() / config.run.name
+    if dest_check.exists() and any(dest_check.iterdir()):
+        raise OrchestrationError(f"{dest_check} already holds files; the result would have nowhere to go. "
+                                 "Move it or pick another run name")
 
     result = RunResult(outcome="failed")
     cost = 0.0
@@ -250,15 +266,18 @@ def _one_attempt(config: RemoteRunConfig, d: Deps, attempt: int, bundle: Bundle,
     out = _Attempt("error", events)
     try:
         pod = d.client.create_pod(jobmod.pod_spec(config, attempt))
-        watchdog = Watchdog(d.client, pod.id,
-                            config.runpod.max_runtime_hours * 3600 + jobmod.WATCHDOG_MARGIN_SECONDS,
+        watchdog = Watchdog(d.client, pod.id, d.ready_timeout_seconds + jobmod.WATCHDOG_SETUP_SECONDS,
                             poll_seconds=d.watchdog_poll_seconds).start()
         pod = _wait_ready(d.client, pod, d)
         session = d.sessions.open(pod)
-        code = _stage_and_run(session, config, bundle, archive, envelope, events, d)
+        code = _stage_and_run(session, config, bundle, archive, envelope, events, d, watchdog)
 
         if code in RETRYABLE:
             out = _Attempt(RETRYABLE[code], events, notes=[f"attempt {attempt}: {RETRYABLE[code]}"])
+        elif code != EXIT_OK and code in (EXIT_FAILED, EXIT_DEADLINE) and not config.safety.download_on_failure:
+            name = {EXIT_FAILED: "failed", EXIT_DEADLINE: "deadline"}[code]
+            out = _Attempt(name, events, notes=["safety.download_on_failure is off: the partial result is not "
+                                                "downloaded and goes with the pod"])
         elif code in (EXIT_OK, EXIT_FAILED, EXIT_DEADLINE):
             received, problems = _download_result(session, events, identity, dest, config, d, workdir)
             name = {EXIT_OK: "completed", EXIT_FAILED: "failed", EXIT_DEADLINE: "deadline"}[code]
@@ -271,7 +290,8 @@ def _one_attempt(config: RemoteRunConfig, d: Deps, attempt: int, bundle: Bundle,
                 if config.safety.confirm_before_destroy_on_download_error and not d.confirm(prompt):
                     out.keep_pod = True
                     out.outcome = "pod_kept"
-                    out.notes.append(f"pod {pod.id} was KEPT with the only copy; destroy it with `sweep` when done")
+                    out.notes.append(f"pod {pod.id} was KEPT with the only copy and bills ${pod.cost_per_hour:.2f}/hour "
+                                     "until destroyed (no timer runs on it now); destroy it with `sweep` when done")
         else:
             out = _Attempt("failed", events, notes=[f"entrypoint exited with {code}"])
     except PodNotReady as e:

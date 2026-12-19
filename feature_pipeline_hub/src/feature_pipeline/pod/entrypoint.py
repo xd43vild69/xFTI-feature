@@ -214,7 +214,7 @@ def run_job(
     job = env.job
     started = clock()
     deadline = started + float(job["max_runtime_hours"]) * 3600
-    outcome = {"phase": "start", "ok": False, "timed_out": False}
+    outcome = {"phase": "start", "ok": False, "timed_out": False, "stopped_early": False}
     code = EXIT_FAILED
 
     for d in (paths.workdir, paths.shm, paths.out, paths.runs):
@@ -238,7 +238,8 @@ def run_job(
             phase("env")
             info = env_gatherer(paths)
             problems = evaluate(info, archive_bytes=paths.archive.stat().st_size if paths.archive.is_file() else 0,
-                                min_free_disk_gb=float(job.get("min_free_disk_gb", 0)))
+                                min_free_disk_gb=float(job.get("min_free_disk_gb", 0)),
+                                min_ram_gb=float(job.get("min_ram_gb", 0)))
             _emit("env", **info, problems=[{"level": p.level, "id": p.id, "message": p.message} for p in problems])
             if any(p.level == "fail" for p in problems):
                 _emit("failed", phase="env", reason="environment")
@@ -252,11 +253,13 @@ def run_job(
         _emit("dataset", files=len(manifest["files"]))  # type: ignore[arg-type]
 
         repos = job["hf_repos"]
+        stop_after = job.get("stop_after", "full")
         stage1 = precache_downloads(repos["base"], repos["nf4"])
         # Present in the job only when the user set a minimum; absent means "do not probe".
         if "min_download_mbps" in job:
             phase("probe")
-            probe = prober(stage1 + train_downloads(repos["base"], repos["nf4"]), env.hf_token,
+            probe = prober(stage1 if stop_after == "precache" else stage1 + train_downloads(repos["base"], repos["nf4"]),
+                           env.hf_token,
                            float(job["min_download_mbps"]), float(job.get("max_download_fraction", 0.5)), left())
             _emit("probe", mbps=round(probe.mbps, 1), total_gb=round(probe.total_bytes / 1e9, 1),
                   estimated_minutes=round(probe.estimated_seconds / 60), approximate=probe.approximate)
@@ -275,6 +278,13 @@ def run_job(
         if r.timed_out or r.exit_code != 0:
             outcome["timed_out"] = r.timed_out
             raise _PhaseFailed("precache", r)
+
+        if stop_after == "precache":
+            # A validation run: network, environment and encryption are proven; nothing trains.
+            _emit("stopped", after="precache")
+            outcome.update(ok=True, stopped_early=True)
+            code = EXIT_OK
+            return code
 
         phase("download-train")
         for item in train_downloads(repos["base"], repos["nf4"]):
@@ -295,8 +305,12 @@ def run_job(
         _emit("failed", phase=outcome["phase"], reason=type(e).__name__)
         code = EXIT_FAILED
     finally:
-        sealed = _seal(env, paths, partial=not outcome["ok"], encryptor=encryptor)
-        _wipe(paths)
+        sealed = None
+        try:
+            sealed = _seal(env, paths, partial=not outcome["ok"] or bool(outcome["stopped_early"]), encryptor=encryptor)
+        finally:
+            # Whatever sealing did, the key and the decrypted data go: this must not depend on it.
+            _wipe(paths)
         outcome.update(phase="done", exit_code=code, sealed=sealed.file if sealed else None)
         _write_status(paths, outcome)
         _emit("done", exit_code=code, sealed=bool(sealed))

@@ -258,3 +258,63 @@ def test_without_check_env_the_environment_is_not_probed(tmp_path):
     rec = Recorder()
     assert run_job(env, paths, Path("/w"), downloader=rec.download, runner=rec.run,
                    encryptor=plain_encrypt, decryptor=plain_decrypt, env_gatherer=boom) == 0
+
+
+def test_stop_after_precache_never_fetches_the_transformer_or_trains(tmp_path, capsys):
+    env, paths = _setup(tmp_path)
+    env.job["stop_after"] = "precache"
+    rec = Recorder()
+    assert _go(env, paths, rec) == 0
+
+    assert [(d.repo, d.allow) for d, _ in rec.downloads] == [("org/base", None), ("org/nf4", ["index.json"])]
+    assert [r[0] for r in rec.runs] == ["precache_ltx23_worker.py"]
+    assert '"event": "stopped"' in capsys.readouterr().out
+
+
+def test_stop_after_precache_still_seals_the_logs_and_wipes_everything(tmp_path):
+    env, paths = _setup(tmp_path)
+    env.job["stop_after"] = "precache"
+    assert _go(env, paths, Recorder()) == 0
+
+    report = SealedOutput.from_json((paths.sealed / "report.json").read_text())
+    got = receive_output(paths.sealed / "result.age", report, tmp_path / "id", tmp_path / "local", decryptor=plain_decrypt)
+    assert "precache.log" in got.files and not any(n.endswith(".safetensors") for n in got.files)
+    assert not paths.identity.exists() and not paths.dataset.exists() and not paths.cache.exists()
+
+
+def test_the_network_probe_only_counts_what_a_stopped_run_will_download(tmp_path):
+    env, paths = _setup(tmp_path)
+    env.job.update(stop_after="precache", min_download_mbps=1.0)
+    seen = []
+
+    def prober(items, token, min_mbps, fraction, seconds_left):
+        from feature_pipeline.pod.network_probe import ProbeReport
+
+        seen.append(list(items))
+        return ProbeReport(500.0, 10**9, 10.0, False, True)
+
+    _go(env, paths, Recorder(), prober=prober)
+    assert len(seen[0]) == 2  # the precache stage only, not the transformer or the NF4 weights
+
+
+def test_a_run_without_stop_after_trains_as_before(tmp_path):
+    env, paths = _setup(tmp_path)
+    rec = Recorder()
+    assert _go(env, paths, rec) == 0 and len(rec.runs) == 2
+
+
+def test_the_identity_is_wiped_even_when_sealing_blows_up_unexpectedly(tmp_path):
+    import tarfile
+
+    env, paths = _setup(tmp_path)
+
+    @contextmanager
+    def exploding_encryptor(recipient, out_path):
+        raise tarfile.TarError("not an OSError or a PackageError")
+        yield  # pragma: no cover
+
+    rec = Recorder()
+    with pytest.raises(tarfile.TarError):
+        run_job(env, paths, Path("/opt/workers"), downloader=rec.download, runner=rec.run,
+                encryptor=exploding_encryptor, decryptor=plain_decrypt)
+    assert not paths.identity.exists() and not paths.dataset.exists() and not paths.cache.exists()

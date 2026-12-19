@@ -111,6 +111,10 @@ def check_output_dir(config: RemoteRunConfig) -> list[Check]:
     if free < MIN_OUTPUT_FREE_BYTES:
         return [fail("output.space", "local", f"only {free / 1024**3:.1f} GB free in {out_dir}",
                      "free some space; checkpoints are downloaded here")]
+    dest = out_dir / config.run.name
+    if dest.exists() and any(dest.iterdir()):
+        return [fail("output.dest", "local", f"{dest} already holds files",
+                     "the result is never mixed into a used folder: move it or change [run] name")]
     return [ok("output.dir", "local", f"{out_dir} writable, {free / 1024**3:.0f} GB free")]
 
 

@@ -10,6 +10,7 @@ from feature_pipeline.infrastructure.remote_package import list_dataset_files
 
 # Measured on 2026-12-18 with the staged downloads (docs/REMOTE_TRAINING.md); `validate` reads the real figure.
 MODEL_DOWNLOAD_GB_ESTIMATE = 107
+PRECACHE_DOWNLOAD_GB_ESTIMATE = 64  # base model without the transformer, measured
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,8 @@ class Plan:
     max_hours: float
     max_attempts: int
     max_cost_per_attempt: float
+    download_gb: int
+    stop_after: str
 
     @property
     def max_cost(self) -> float:
@@ -42,6 +45,8 @@ def build_plan(config: RemoteRunConfig) -> Plan:
         skipped_links=len(files.skipped_links), pod_name=f"xfti-{config.run.name}-<n>", gpu=r.gpu,
         disk_gb=r.container_disk_gb, image=r.image, max_hours=r.max_runtime_hours,
         max_attempts=r.max_attempts, max_cost_per_attempt=r.max_price_per_hour * r.max_runtime_hours,
+        download_gb=PRECACHE_DOWNLOAD_GB_ESTIMATE if config.run.stop_after == "precache" else MODEL_DOWNLOAD_GB_ESTIMATE,
+        stop_after=config.run.stop_after,
     )
 
 
@@ -53,9 +58,10 @@ def format_plan(plan: Plan) -> str:
         + (f"; {plan.skipped_links} symlink(s) skipped" if plan.skipped_links else ""),
         f"  pod        {plan.pod_name}: {plan.gpu}, {plan.disk_gb} GB disk, Secure Cloud, SSH only",
         f"  image      {plan.image}",
-        f"  download   ~{MODEL_DOWNLOAD_GB_ESTIMATE} GB of models from Hugging Face, inside the pod",
+        f"  download   ~{plan.download_gb} GB of models from Hugging Face, inside the pod",
         f"  time limit {plan.max_hours:g} h per pod, up to {plan.max_attempts} pod(s)",
         f"  max cost   ${plan.max_cost_per_attempt:.2f} per pod, ${plan.max_cost:.2f} at most (price cap x time limit)",
+        *([f"  stops      after the {plan.stop_after}: no training, no LoRA is produced"] if plan.stop_after != "full" else []),
         "  result     encrypted to your public key in the pod, downloaded, verified and opened here; "
         "the pod is destroyed only after that",
     ]

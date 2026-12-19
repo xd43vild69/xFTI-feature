@@ -165,3 +165,33 @@ def test_the_real_adapters_refuse_to_pretend():
         client.create_pod(None)  # type: ignore[arg-type]
     with pytest.raises(NotImplementedError):
         adapters.OpenSshSessionFactory(Path("k")).open(Pod("p", "n", "running"))
+
+
+def test_job_and_plan_carry_stop_after(tmp_path):
+    cfg = make_config(tmp_path, stop_after="precache", container_disk_gb=100)
+    assert job.build_job(cfg, "d")["stop_after"] == "precache"
+    assert job.build_job(make_config(tmp_path), "d")["stop_after"] == "full"
+    text = format_plan(build_plan(cfg))
+    assert "~64 GB" in text and "no training" in text
+    assert "~107 GB" in format_plan(build_plan(make_config(tmp_path)))
+
+
+def test_a_rearmed_watchdog_follows_the_new_deadline():
+    c = _client_with("xfti-a-1")
+    w = Watchdog(c, "p0", 3600, poll_seconds=0.01).start()
+    w.rearm(0.05)  # shortened: it must now fire
+    time.sleep(0.4)
+    assert w.fired and c.pods == {}
+
+    c2 = _client_with("xfti-a-1")
+    w2 = Watchdog(c2, "p0", 0.1, poll_seconds=0.01).start()
+    w2.rearm(3600)  # extended: it must not fire at the old deadline
+    time.sleep(0.4)
+    assert not w2.fired and "p0" in c2.pods
+    w2.cancel()
+
+
+def test_job_demands_ram_only_from_runs_that_train(tmp_path):
+    assert job.build_job(make_config(tmp_path), "d")["min_ram_gb"] == 48.0
+    short = make_config(tmp_path, stop_after="precache", container_disk_gb=100)
+    assert job.build_job(short, "d")["min_ram_gb"] == 0

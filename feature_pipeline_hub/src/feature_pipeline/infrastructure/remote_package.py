@@ -30,6 +30,7 @@ CAPTION_SUFFIX = ".txt"
 MANIFEST_NAME = "MANIFEST.json"
 MANIFEST_VERSION = 1
 _CHUNK = 1024 * 1024
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024  # a manifest lists names and hashes; anything bigger is not one
 
 Encryptor = Callable[[str, Path], AbstractContextManager[IO[bytes]]]
 Decryptor = Callable[[Path, Path], AbstractContextManager[IO[bytes]]]
@@ -211,7 +212,8 @@ def package_dataset(
     if not selected.images:
         raise PackageError("no images to package")
     image_stems = {p.with_suffix("") for p in selected.images}
-    missing = [p.name for p in selected.images if p.with_suffix(CAPTION_SUFFIX) not in set(selected.captions)]
+    caption_set = set(selected.captions)
+    missing = [p.name for p in selected.images if p.with_suffix(CAPTION_SUFFIX) not in caption_set]
     if missing:
         raise PackageError(f"{len(missing)} image(s) without a caption")
     # A caption whose image is excluded must not travel alone.
@@ -278,6 +280,8 @@ def extract_archive(
             if manifest is None:
                 if member.name != MANIFEST_NAME:
                     raise PackageError("archive does not start with its manifest")
+                if member.size > MAX_MANIFEST_BYTES:
+                    raise PackageError("the manifest is implausibly large")
                 manifest = json.loads(stream.read())
                 if not isinstance(manifest, dict) or manifest.get("version") != MANIFEST_VERSION:
                     raise PackageError("unsupported manifest version")
@@ -288,6 +292,9 @@ def extract_archive(
             entry = expected.get(rel.as_posix())
             if entry is None or rel.as_posix() in seen:
                 raise PackageError("archive contains a file the manifest does not list")
+            if member.size != entry["size"]:
+                # Checked before writing: the archive may come from a pod we do not control.
+                raise PackageError("a file's size does not match its manifest entry")
             target = dest.joinpath(*rel.parts)
             target.parent.mkdir(parents=True, exist_ok=True)
             h = hashlib.sha256()

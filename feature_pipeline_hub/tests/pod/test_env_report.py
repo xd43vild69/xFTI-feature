@@ -117,3 +117,13 @@ def test_ram_is_unknown_when_neither_source_can_be_read(tmp_path):
     from feature_pipeline.pod.env_report import available_ram_gb
 
     assert available_ram_gb(tmp_path / "nope", tmp_path / "nocg") is None
+
+
+def test_too_little_ram_stops_a_run_that_trains_before_the_download():
+    problems = evaluate({**GOOD, "ram_gb": 34.5}, archive_bytes=0, min_ram_gb=48)
+    assert _ids(problems, "fail") == {"ram"} and not _ids(problems, "warn")
+
+
+def test_ram_is_only_a_warning_when_no_minimum_is_asked():
+    assert _ids(evaluate({**GOOD, "ram_gb": 34.5}, archive_bytes=0), "warn") == {"ram"}
+    assert not _ids(evaluate({**GOOD, "ram_gb": 64.0}, archive_bytes=0, min_ram_gb=48), "fail")

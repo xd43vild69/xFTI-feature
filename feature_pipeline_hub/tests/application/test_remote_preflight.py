@@ -175,3 +175,19 @@ def test_cli_exit_codes(tmp_path, capsys, monkeypatch):
     (tmp_path / "out").rmdir()
     assert main(["validate", str(path), "--offline"]) == 1
     assert "NOT ready" in format_report(run_preflight(load_config(path), offline=True, env=ENV))
+
+
+def test_a_used_result_folder_is_caught_before_any_money_is_spent(tmp_path):
+    cfg = _write(tmp_path)
+    used = tmp_path / "out" / "test-001"
+    used.mkdir()
+    (used / "old.safetensors").write_bytes(b"previous")
+    report = run_preflight(load_config(cfg), offline=True)
+    assert "output.dest" in _ids(report, "fail")
+
+
+def test_an_empty_result_folder_is_fine(tmp_path):
+    cfg = _write(tmp_path)
+    (tmp_path / "out" / "test-001").mkdir()
+    report = run_preflight(load_config(cfg), offline=True)
+    assert "output.dest" not in _ids(report, "fail")
