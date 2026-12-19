@@ -29,9 +29,13 @@ class Script:
         self.said.append(text)
 
 
+KEYGEN_CALLS: list[list[str]] = []
+
+
 def fake_run(args, **kw):
-    if args[0] == "age-keygen" and args[1] == "-o":
-        Path(args[2]).write_text("AGE-SECRET-KEY-1QQQ\n")
+    if args[0] == "age-keygen" and "-o" in args:
+        KEYGEN_CALLS.append(list(args))
+        Path(args[args.index("-o") + 1]).write_text("AGE-SECRET-KEY-1QQQ\n")
         return subprocess.CompletedProcess(args, 0, "", "")
     if args[0] == "age-keygen" and args[1] == "-y":
         return subprocess.CompletedProcess(args, 0, RECIPIENT + "\n", "")
@@ -109,3 +113,11 @@ def test_cli_init_needs_a_terminal(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr("sys.stdin.isatty", lambda: False, raising=False)
     assert main(["init", str(tmp_path / "r.toml")]) == 2
     assert "interactive" in capsys.readouterr().err
+
+
+def test_init_asks_age_for_a_classic_key(tmp_path):
+    KEYGEN_CALLS.clear()
+    from feature_pipeline.infrastructure.remote_package import run_keygen
+
+    run_keygen(fake_run, "-o", str(tmp_path / "key.txt"))
+    assert KEYGEN_CALLS == [["age-keygen", "-pq=false", "-o", str(tmp_path / "key.txt")]]

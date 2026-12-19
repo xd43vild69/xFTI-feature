@@ -18,6 +18,7 @@ from typing import Any, Protocol
 
 from pydantic import ValidationError
 
+from feature_pipeline.infrastructure.remote_package import run_keygen
 from feature_pipeline.domain.remote_config import (
     CryptoSection,
     DatasetSection,
@@ -106,7 +107,7 @@ def _ask_age_identity(
             if not p.confirm(f"{path} does not exist. Generate a new age key there?", default=False):
                 continue
             path.parent.mkdir(parents=True, exist_ok=True)
-            done = run(["age-keygen", "-o", str(path)], capture_output=True, text=True, check=False)
+            done = run_keygen(run, "-o", str(path))
             if done.returncode != 0:
                 raise InitAborted("age-keygen failed")
             path.chmod(0o600)

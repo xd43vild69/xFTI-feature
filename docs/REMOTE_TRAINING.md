@@ -100,6 +100,8 @@ RTX **A4000** (Ampere `sm_86`, 16 GB), imagen `runpod/pytorch:3.1.0-cu1281-torch
 | `age` | no viene en la imagen; `apt-get install age` → 1.1.1 (Ubuntu 24.04); cifrado/descifrado con nuestro código OK, y una clave distinta **no** descifra |
 | Red hacia Hugging Face (una conexión, 8 archivos de 34,65 MB) | 17,1 s para 277 MB: **~130 Mbps de media** (74-175 Mbps según archivo). Descargar ~107 GB así: ~1,8 h |
 
+**Hallazgo con el Mac (age 1.4.0):** `age-keygen` genera por defecto claves **post-cuánticas** (`age1pq1…`) y el `age` del pod (1.1.1, Ubuntu 24.04) no las entiende: ni para descifrar el dataset ni para sellar el LoRA a tu clave. Todas las claves se piden ahora clásicas con `age-keygen -pq=false` (las versiones anteriores a 1.4 no conocen la opción y se reintenta sin ella), una clave pública `age1pq1…` se rechaza con un mensaje que dice qué hacer, y la clave efímera post-cuántica se rechaza. Pasar a post-cuántico exigiría un `age` ≥ 1.3 en el pod (binario oficial con hash fijado).
+
 **Consecuencias:**
 - `min_download_mbps = 200` **habría rechazado este pod**. Fue un supuesto mío; hay que bajarlo y medir con varias conexiones en paralelo (falta).
 - El informe de entorno leía la RAM de `/proc/meminfo` y habría aprobado un pod con 34 GB para un trabajo que necesita ~48. **Corregido**: toma el menor entre la RAM del servidor y el límite del cgroup (v1 y v2), con tests (`pod/env_report.available_ram_gb`).

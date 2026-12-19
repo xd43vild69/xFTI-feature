@@ -211,3 +211,48 @@ def test_a_member_larger_than_the_manifest_says_is_refused_before_it_is_written(
     with pytest.raises(PackageError, match="size"):
         extract_archive(archive, tmp_path / "id", dest, decryptor=plain)
     assert not (dest / "a.png").exists()
+
+
+CLASSIC_OUT = "# public key: age1" + "q" * 58 + "\nAGE-SECRET-KEY-1CLASSIC\n"
+PQ_OUT = "# public key: age1pq1" + "q" * 100 + "\nAGE-SECRET-KEY-PQ-1POSTQUANTUM\n"
+
+
+def test_keys_are_requested_classic_so_the_pods_old_age_can_use_them():
+    calls = []
+
+    def run(args, **kw):
+        calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0, CLASSIC_OUT, "")
+
+    key = generate_ephemeral_key(run)
+    assert calls == [["age-keygen", "-pq=false"]] and key.recipient.startswith("age1")
+
+
+def test_an_age_older_than_1_4_is_asked_again_without_the_flag_it_does_not_know():
+    calls = []
+
+    def run(args, **kw):
+        calls.append(list(args))
+        if "-pq=false" in args:
+            return subprocess.CompletedProcess(args, 2, "", "flag provided but not defined: -pq")
+        return subprocess.CompletedProcess(args, 0, CLASSIC_OUT, "")
+
+    assert generate_ephemeral_key(run).identity.endswith("CLASSIC\n")
+    assert calls == [["age-keygen", "-pq=false"], ["age-keygen"]]
+
+
+def test_a_post_quantum_key_is_never_accepted_for_the_pod():
+    with pytest.raises(PackageError, match="post-quantum"):
+        generate_ephemeral_key(lambda *a, **k: subprocess.CompletedProcess(a, 0, PQ_OUT, ""))
+
+
+def test_an_unrelated_keygen_failure_is_not_retried_into_a_post_quantum_key():
+    calls = []
+
+    def run(args, **kw):
+        calls.append(list(args))
+        return subprocess.CompletedProcess(args, 1, "", "permission denied")
+
+    with pytest.raises(PackageError):
+        generate_ephemeral_key(run)
+    assert len(calls) == 1

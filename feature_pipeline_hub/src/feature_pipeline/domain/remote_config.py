@@ -77,6 +77,9 @@ class CryptoSection(_Strict):
     def _recipient(cls, v: str) -> str:
         if v.startswith("AGE-SECRET-KEY-"):
             raise ValueError("this is a PRIVATE key; put its path in age_identity and the public 'age1...' here")
+        if v.startswith("age1pq1"):
+            raise ValueError("this is a post-quantum key and the pod's age (1.1.1) cannot use it; "
+                             "generate a classic one with `age-keygen -pq=false -o <file>`")
         if not _AGE_RECIPIENT.match(v):
             raise ValueError("not an age public key ('age1' followed by 58 characters)")
         return v

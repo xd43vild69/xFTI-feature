@@ -110,3 +110,8 @@ def test_a_real_run_cannot_stop_early():
 
 def test_stop_after_defaults_to_the_whole_run():
     assert _config().run.stop_after == "full"
+
+
+def test_a_post_quantum_recipient_gets_a_message_that_says_what_to_do():
+    with pytest.raises(ValidationError, match=r"age-keygen -pq=false"):
+        CryptoSection(age_identity="/k", age_recipient="age1pq1" + "q" * 100)

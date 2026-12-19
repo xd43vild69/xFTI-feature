@@ -120,8 +120,22 @@ class EphemeralKey:
     identity: str = field(repr=False)
 
 
+def run_keygen(run: Callable[..., "subprocess.CompletedProcess[str]"], *extra: str) -> "subprocess.CompletedProcess[str]":
+    """Run `age-keygen` asking for a CLASSIC X25519 key, whatever version of age this is.
+
+    age 1.4 generates post-quantum keys by default (`age1pq1...`) and needs `-pq=false` for a classic
+    one. The pod runs the age of Ubuntu 24.04 (1.1.1), which cannot use a post-quantum key at all, so
+    both the dataset's key and the user's must be classic. Older versions do not know the flag and
+    already make classic keys: they are asked again without it.
+    """
+    done = run(["age-keygen", "-pq=false", *extra], capture_output=True, text=True, check=False)
+    if done.returncode != 0 and "not defined" in (done.stderr or ""):
+        done = run(["age-keygen", *extra], capture_output=True, text=True, check=False)
+    return done
+
+
 def generate_ephemeral_key(run: Callable[..., "subprocess.CompletedProcess[str]"] = subprocess.run) -> EphemeralKey:
-    done = run(["age-keygen"], capture_output=True, text=True, check=False)
+    done = run_keygen(run)
     if done.returncode != 0:
         raise PackageError("age-keygen failed; is age installed?")
     recipient = ""
@@ -130,6 +144,8 @@ def generate_ephemeral_key(run: Callable[..., "subprocess.CompletedProcess[str]"
             recipient = line.split(":", 1)[1].strip()
     if not recipient or "AGE-SECRET-KEY-" not in done.stdout:
         raise PackageError("age-keygen produced no usable key")
+    if recipient.startswith("age1pq1"):
+        raise PackageError("age-keygen made a post-quantum key, which the pod's age cannot use")
     return EphemeralKey(recipient=recipient, identity=done.stdout)
 
 
