@@ -150,10 +150,11 @@ def check_keys(config: RemoteRunConfig) -> list[Check]:
     )
 
 
-def check_environment(config: RemoteRunConfig, env: dict[str, str]) -> list[Check]:
+def check_environment(config: RemoteRunConfig, env: dict[str, str], *, needs_runpod: bool = True) -> list[Check]:
     """Only whether each variable is set; the value is never read into a message."""
     out: list[Check] = []
-    for name in (config.runpod.api_key_env, config.huggingface.token_env):
+    names = (config.runpod.api_key_env, config.huggingface.token_env) if needs_runpod else (config.huggingface.token_env,)
+    for name in names:
         if env.get(name, "").strip():
             out.append(ok(f"env.{name}", "local", f"{name} is set"))
         else:

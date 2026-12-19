@@ -219,3 +219,41 @@ def test_the_runpod_check_calls_the_live_v2_api_with_a_bearer_key(tmp_path):
 def test_the_runpod_check_tells_a_bad_key_from_a_key_without_permission(tmp_path, status, fragment):
     _, out = _runpod_checks(tmp_path, status)
     assert out[0].status == "fail" and fragment in out[0].message
+
+
+# ── `run --pod`: a pod the user created ──────────────────────────────────────
+
+
+def _run_cli(tmp_path, args, confirm=None, env=None, monkeypatch=None):
+    monkeypatch.setattr("feature_pipeline.infrastructure.remote_checks.shutil.which", lambda _: "/usr/bin/x")
+    cfg = _write(tmp_path)
+    asked: list[str] = []
+    code = main(["run", str(cfg), *args], environ=ENV if env is None else env, secrets_path=tmp_path / "none.toml",
+                run_confirm=lambda q: asked.append(q) or (confirm if confirm is not None else False),
+                http=_http(GOOD_NET))
+    return code, asked
+
+
+def test_run_does_not_need_a_runpod_key_because_the_pod_is_yours(tmp_path, monkeypatch, capsys):
+    code, asked = _run_cli(tmp_path, ["--pod", "203.0.113.7:40022"], confirm=False,
+                           env={"HF_TOKEN": "t"}, monkeypatch=monkeypatch)
+    out = capsys.readouterr().out
+    assert "RUNPOD_API_KEY" not in out and "runpod.api" not in out
+    assert code == 1 and "nothing was sent" in out and asked and "203.0.113.7:40022" in asked[0]
+
+
+def test_run_says_the_pod_will_not_be_created_or_destroyed_and_asks_before_connecting(tmp_path, monkeypatch, capsys):
+    _run_cli(tmp_path, ["--pod", "203.0.113.7:40022"], confirm=False, monkeypatch=monkeypatch)
+    out = capsys.readouterr().out
+    assert "will NOT create, stop or destroy it" in out and "Plan (nothing has been created)" in out
+
+
+def test_run_refuses_a_bad_address_before_anything_else_happens(tmp_path, monkeypatch, capsys):
+    code, asked = _run_cli(tmp_path, ["--pod=-oProxyCommand=x:22"], confirm=True, monkeypatch=monkeypatch)
+    assert code == 2 and asked == [] and "valid" in capsys.readouterr().err
+
+
+def test_run_stops_when_the_checks_fail_and_never_asks_to_connect(tmp_path, monkeypatch, capsys):
+    code, asked = _run_cli(tmp_path, ["--pod", "203.0.113.7:40022"], confirm=True, env={},
+                           monkeypatch=monkeypatch)
+    assert code == 1 and asked == [] and "HF_TOKEN" in capsys.readouterr().out

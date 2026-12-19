@@ -96,7 +96,7 @@ class RunpodSection(_Strict):
     api_key_env: str = "RUNPOD_API_KEY"
     # Measured on the pod before the large downloads; below this (or if the projected
     # download exceeds the fraction of the time limit) the pod is destroyed and nothing trains.
-    min_download_mbps: float = Field(default=200.0, ge=0)
+    min_download_mbps: float = Field(default=100.0, ge=0)
     max_download_fraction: float = Field(default=0.4, gt=0, le=1)
     # The trainer loads the 38 GB bf16 transformer into RAM before swapping in the NF4 weights. A pod
     # below this is rejected BEFORE the ~107 GB download (not after hours of it) in a run that trains.

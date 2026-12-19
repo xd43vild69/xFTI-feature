@@ -67,7 +67,7 @@ def test_find_secrets_reports_kind_not_content():
 
 def test_network_gate_has_sane_defaults_and_bounds():
     r = RunpodSection(max_price_per_hour=1, image="reg/x:1")
-    assert (r.min_download_mbps, r.max_download_fraction) == (200.0, 0.4)
+    assert (r.min_download_mbps, r.max_download_fraction) == (100.0, 0.4)
     with pytest.raises(ValidationError):
         RunpodSection(max_price_per_hour=1, image="reg/x:1", max_download_fraction=0)
     with pytest.raises(ValidationError):

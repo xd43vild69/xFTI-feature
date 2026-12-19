@@ -81,7 +81,9 @@ def run_preflight(
     offline: bool = False,
     env: Mapping[str, str] | None = None,
     http: rc.HttpGet = rc.urllib_get,
+    needs_runpod: bool = True,
 ) -> PreflightReport:
+    """`needs_runpod=False` is for a pod the user created: no RunPod key is used, so none is required."""
     environment = dict(os.environ if env is None else env)
     report = PreflightReport()
 
@@ -92,12 +94,13 @@ def run_preflight(
     report.extend(rc.check_dataset(config))
     report.extend(rc.check_output_dir(config))
     report.extend(rc.check_keys(config))
-    report.extend(rc.check_environment(config, environment))
+    report.extend(rc.check_environment(config, environment, needs_runpod=needs_runpod))
     report.extend(rc.check_tools())
     report.extend(rc.check_audit_log(config))
     if not report.ok or offline:
         return report
 
     report.extend(rc.check_huggingface(config, environment, http))
-    report.extend(rc.check_runpod(config, environment, http))
+    if needs_runpod:
+        report.extend(rc.check_runpod(config, environment, http))
     return report

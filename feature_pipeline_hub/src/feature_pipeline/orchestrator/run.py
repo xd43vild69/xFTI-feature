@@ -4,8 +4,10 @@ preflight (done by the caller) -> package -> [pod -> upload -> bootstrap -> entr
 download -> verify] x attempts -> destroy and confirm -> audit.
 
 The invariants this file exists to keep:
-  * a pod is destroyed on every path out (success, failure, exception), and "destroyed" means
-    the provider says it is gone, not that a call returned;
+  * a pod this tool created is destroyed on every path out (success, failure, exception), and
+    "destroyed" means the provider says it is gone, not that a call returned. A pod the user
+    created and handed over (`Deps.manage_pods = False`) is the opposite: it is never stopped,
+    destroyed or retried here, and the result says so loudly;
   * the one exception is a result that could not be downloaded and the user declined the
     destruction: then the pod is kept, loudly, because it holds the only copy;
   * a LoRA counts as a result only after `receive_output` verified and opened it;
@@ -62,6 +64,8 @@ class Deps:
     client: RunpodClient
     sessions: SessionFactory
     env: Mapping[str, str]
+    # False when the user created the pod: no watchdog, no destruction, one attempt.
+    manage_pods: bool = True
     encryptor: Encryptor = age_encrypt
     decryptor: Decryptor = age_decrypt
     keygen: Callable[[], EphemeralKey] = generate_ephemeral_key
@@ -86,6 +90,7 @@ class RunResult:
     pod_ids: list[str] = field(default_factory=list)
     destruction_confirmed: bool = False
     kept_pod: str | None = None
+    left_running: list[str] = field(default_factory=list)  # pods handed over by the user, still billing
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -121,7 +126,7 @@ def _remote(session: RemoteSession, command: str, what: str, *, stdin_text: str 
 
 
 def _stage_and_run(session: RemoteSession, config: RemoteRunConfig, bundle: Bundle, archive: Path,
-                   envelope: str, events: Events, d: Deps, watchdog: Watchdog) -> int:
+                   envelope: str, events: Events, d: Deps, watchdog: Watchdog | None) -> int:
     _remote(session, jobmod.prepare_command(), "preparing the pod")
     session.upload(bundle.path, jobmod.REMOTE_BUNDLE)
 
@@ -152,9 +157,11 @@ def _stage_and_run(session: RemoteSession, config: RemoteRunConfig, bundle: Bund
             d.on_event(event)
 
     # The pod's own limit starts now, not at creation: move the local timer with it.
-    watchdog.rearm(config.runpod.max_runtime_hours * 3600 + jobmod.WATCHDOG_MARGIN_SECONDS)
+    if watchdog is not None:
+        watchdog.rearm(config.runpod.max_runtime_hours * 3600 + jobmod.WATCHDOG_MARGIN_SECONDS)
     code = session.run(jobmod.entrypoint_command(), stdin_text=envelope, on_line=on_line)
-    watchdog.rearm(jobmod.WATCHDOG_DOWNLOAD_SECONDS)
+    if watchdog is not None:
+        watchdog.rearm(jobmod.WATCHDOG_DOWNLOAD_SECONDS)
     return code
 
 
@@ -208,7 +215,9 @@ def execute_run(config: RemoteRunConfig, d: Deps) -> RunResult:
         envelope = json.dumps({"identity": key.identity, "hf_token": token,
                                "job": jobmod.build_job(config, package.manifest_digest)})
 
-        for attempt in range(1, config.runpod.max_attempts + 1):
+        # A pod handed over by the user cannot be replaced by another one, so there is one attempt.
+        attempts = config.runpod.max_attempts if d.manage_pods else 1
+        for attempt in range(1, attempts + 1):
             attempt_result, pod, pod_cost = _one_attempt(config, d, attempt, bundle, archive,
                                                          envelope, identity_file, dest, workdir)
             cost += pod_cost
@@ -222,23 +231,30 @@ def execute_run(config: RemoteRunConfig, d: Deps) -> RunResult:
             result.outcome, result.received = attempt_result.outcome, attempt_result.received
             if attempt_result.keep_pod and pod is not None:
                 result.kept_pod = pod.id
+            if not d.manage_pods and pod is not None:
+                result.left_running.append(pod.id)
             if attempt_result.outcome not in (*RETRYABLE.values(), NOT_READY):
                 break
         else:
-            result.notes.append(f"gave up after {config.runpod.max_attempts} attempt(s)")
+            result.notes.append(f"gave up after {attempts} attempt(s)")
     except PackageError as e:
         result.outcome, result.notes = "failed", [f"packaging failed: {e}"]
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
         # Every attempt destroys its own pod; ask the provider once more at the end.
-        result.destruction_confirmed = result.kept_pod is None and not _survivors(d.client, result.pod_ids)
+        if d.manage_pods:
+            result.destruction_confirmed = result.kept_pod is None and not _survivors(d.client, result.pod_ids)
+        else:
+            result.notes.append("the pod was created by you and is STILL RUNNING and billing: "
+                                "destroy it in the RunPod console when you are done")
         record = AuditRecord(
             run_name=config.run.name, started_at=started.isoformat(), outcome=result.outcome,
             attempts=len(result.pod_ids), pod_ids=result.pod_ids, gpu=gpu,
             duration_seconds=round(d.clock() - clock_start, 1), cost_estimate_usd=round(cost, 2),
             download_mbps=mbps, lora_files=dict(result.received.files) if result.received else {},
             manifest_digest=result.received.manifest_digest if result.received else "",
-            pod_destroyed=result.kept_pod is None, destruction_confirmed=result.destruction_confirmed,
+            pod_destroyed=d.manage_pods and result.kept_pod is None,
+            destruction_confirmed=result.destruction_confirmed,
             notes=result.notes,
         )
         append_record(Path(config.safety.audit_log), record)
@@ -266,8 +282,9 @@ def _one_attempt(config: RemoteRunConfig, d: Deps, attempt: int, bundle: Bundle,
     out = _Attempt("error", events)
     try:
         pod = d.client.create_pod(jobmod.pod_spec(config, attempt))
-        watchdog = Watchdog(d.client, pod.id, d.ready_timeout_seconds + jobmod.WATCHDOG_SETUP_SECONDS,
-                            poll_seconds=d.watchdog_poll_seconds).start()
+        if d.manage_pods:
+            watchdog = Watchdog(d.client, pod.id, d.ready_timeout_seconds + jobmod.WATCHDOG_SETUP_SECONDS,
+                                poll_seconds=d.watchdog_poll_seconds).start()
         pod = _wait_ready(d.client, pod, d)
         session = d.sessions.open(pod)
         code = _stage_and_run(session, config, bundle, archive, envelope, events, d, watchdog)
@@ -284,7 +301,7 @@ def _one_attempt(config: RemoteRunConfig, d: Deps, attempt: int, bundle: Bundle,
             if received is None and code == EXIT_OK:
                 name = "failed"
             out = _Attempt(name, events, received, notes=problems)
-            if received is None and events.find("sealed") is not None:
+            if received is None and events.find("sealed") is not None and d.manage_pods:
                 prompt = (f"The result of {config.run.name} could not be downloaded or verified. "
                           "Destroying the pod now would lose it. Destroy anyway?")
                 if config.safety.confirm_before_destroy_on_download_error and not d.confirm(prompt):
@@ -306,7 +323,7 @@ def _one_attempt(config: RemoteRunConfig, d: Deps, attempt: int, bundle: Bundle,
                 pass
         if watchdog is not None:
             watchdog.cancel()
-        if pod is not None and not out.keep_pod:
+        if pod is not None and not out.keep_pod and d.manage_pods:
             if not destroy_and_confirm(d.client, pod.id, sleep=d.sleep):
                 out.notes.append(f"pod {pod.id} COULD NOT BE CONFIRMED DESTROYED; run `sweep` now")
     hours = (d.clock() - started) / 3600

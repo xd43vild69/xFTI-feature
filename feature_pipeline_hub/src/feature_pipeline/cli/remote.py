@@ -24,6 +24,15 @@ from feature_pipeline.application.remote_init import (
 from feature_pipeline.application.remote_preflight import ConfigLoadError, load_config, run_preflight
 from feature_pipeline.domain.preflight import PreflightReport
 from feature_pipeline.domain.remote_config import RemoteRunConfig
+from feature_pipeline.infrastructure.remote_checks import HttpGet
+from feature_pipeline.orchestrator.adapters import (
+    AdapterError,
+    ManualPodClient,
+    OpenSshSessionFactory,
+    parse_pod_address,
+)
+from feature_pipeline.orchestrator.interfaces import SessionFactory
+from feature_pipeline.orchestrator.run import Deps, OrchestrationError, execute_run
 from feature_pipeline.infrastructure.remote_secrets import (
     SECRETS_FILE,
     SecretsError,
@@ -51,6 +60,10 @@ def format_report(report: PreflightReport) -> str:
     return "\n".join(lines)
 
 
+def _names_needed(config: RemoteRunConfig, manual_pod: bool) -> list[str]:
+    return [config.huggingface.token_env] if manual_pod else [config.runpod.api_key_env, config.huggingface.token_env]
+
+
 def _hidden_ask(name: str) -> str:
     return getpass.getpass(f"{name} (typed hidden): ")
 
@@ -66,9 +79,10 @@ def _environment(
     secrets_path: Path,
     ask: Callable[[str], str] | None,
     offer: Callable[[str], bool] | None,
+    manual_pod: bool = False,
 ) -> dict[str, str]:
-    """The process environment plus the two secrets the run needs, found where the user keeps them."""
-    names = [config.runpod.api_key_env, config.huggingface.token_env]
+    """The process environment plus the secrets the run needs, found where the user keeps them."""
+    names = _names_needed(config, manual_pod)
     resolved = resolve_secrets(names, environ, secrets_path, ask=ask, offer_save=offer)
     for name in names:
         if name in resolved.sources:
@@ -93,6 +107,56 @@ def _secrets_command(args: argparse.Namespace, path: Path, ask: Callable[[str], 
     return 0
 
 
+def _run_on_manual_pod(
+    config: RemoteRunConfig,
+    address: str,
+    env: Mapping[str, str],
+    confirm: Callable[[str], bool] | None,
+    factory: SessionFactory | None,
+) -> int:
+    try:
+        host, port = parse_pod_address(address)
+    except AdapterError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    print()
+    print(format_plan(build_plan(config)))
+    print(f"\n  pod        {host}:{port}, created by you. This tool will NOT create, stop or destroy it:"
+          "\n             it keeps billing until you destroy it in the RunPod console.")
+    ask = confirm or (lambda q: input(f"{q} (y/N): ").strip().lower() in ("y", "yes", "s", "si", "sí"))
+    if not ask(f"Connect to {host}:{port} and run {config.run.name}?"):
+        print("stopped: nothing was sent")
+        return 1
+    ssh = factory or OpenSshSessionFactory(Path(config.ssh.private_key))
+    try:
+        result = execute_run(config, Deps(client=ManualPodClient(host, port), sessions=ssh, env=env,
+                                          manage_pods=False, on_event=_show_event))
+    except OrchestrationError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    finally:
+        if isinstance(ssh, OpenSshSessionFactory):
+            ssh.cleanup()
+    print(f"\nresult: {result.outcome}")
+    if result.received is not None:
+        print(f"  saved in {Path(config.output.dir).expanduser() / config.run.name}: "
+              + ", ".join(sorted(result.received.files)))
+    for note in result.notes:
+        print(f"  note: {note}")
+    print("\n!! The pod is STILL RUNNING and billing. Destroy it in the RunPod console when you are done.")
+    return 0 if result.ok else 1
+
+
+def _show_event(event: dict[str, object]) -> None:
+    """Names and numbers only: the pod never reports a filename or a caption."""
+    name = event.get("event")
+    if name not in ("phase", "dataset", "probe", "stopped", "failed", "done", "seal_failed", "sealed"):
+        return
+    keys = ("name", "files", "mbps", "after", "phase", "reason", "exit_code")
+    detail = " ".join(f"{k}={event[k]}" for k in keys if k in event)
+    print(f"  pod: {name} {detail}".rstrip())
+
+
 def main(
     argv: Sequence[str] | None = None,
     prompter: Prompter | None = None,
@@ -101,6 +165,9 @@ def main(
     secrets_path: Path = SECRETS_FILE,
     secret_ask: Callable[[str], str] | None = None,
     secret_offer: Callable[[str], bool] | None = None,
+    run_confirm: Callable[[str], bool] | None = None,
+    ssh_factory: SessionFactory | None = None,
+    http: HttpGet | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(prog="xfti-remote")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -110,6 +177,10 @@ def main(
     dr = sub.add_parser("dry-run", help="validate, then show what would be uploaded and the most it could cost")
     dr.add_argument("config", type=Path)
     dr.add_argument("--offline", action="store_true", help="skip the read-only network checks")
+    rn = sub.add_parser("run", help="run on a pod YOU created: it connects over SSH and never creates or destroys anything")
+    rn.add_argument("config", type=Path)
+    rn.add_argument("--pod", required=True, metavar="HOST:PORT",
+                    help="the pod's SSH address, from RunPod > Connect > Direct TCP ports")
     sec = sub.add_parser("secrets", help="keep the RunPod and Hugging Face tokens on this machine (mode 600 file)")
     sec.add_argument("action", choices=["list", "set", "forget"])
     sec.add_argument("name", nargs="?", help="variable name, e.g. HF_TOKEN (not needed for list)")
@@ -147,15 +218,21 @@ def main(
     except ConfigLoadError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+    manual = args.command == "run"
     try:
         env = _environment(config, env_now, secrets_path,
                            secret_ask or (_hidden_ask if interactive else None),
-                           secret_offer or (_offer_save if interactive else None))
+                           secret_offer or (_offer_save if interactive else None), manual_pod=manual)
     except SecretsError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    report = run_preflight(config, offline=args.offline, env=env)
+    report = run_preflight(config, offline=False if manual else args.offline, env=env, needs_runpod=not manual,
+                           **({"http": http} if http else {}))
     print(format_report(report))
+    if manual:
+        if not report.ok:
+            return 1
+        return _run_on_manual_pod(config, args.pod, env, run_confirm, ssh_factory)
     if args.command == "dry-run" and report.ok:
         print()
         print(format_plan(build_plan(config)))

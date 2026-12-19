@@ -105,7 +105,7 @@ def test_job_has_no_paths_or_secrets_and_carries_the_training_settings(tmp_path)
         assert not {"model_id", "dataset_path", "cache_dir", "output_dir"} & set(settings)
     assert j["train"]["total_steps"] == 50 and j["train"]["low_vram_12gb"] is False
     assert j["hf_repos"] == {"base": "diffusers/LTX-2.3-Diffusers", "nf4": "AcademiaSD/LTX23_NF4"}
-    assert j["check_env"] and j["min_download_mbps"] == 200.0 and j["dataset_digest"] == "digest123"
+    assert j["check_env"] and j["min_download_mbps"] == 100.0 and j["dataset_digest"] == "digest123"
     assert "hf_token" not in j and "identity" not in j and "AGE-SECRET" not in json.dumps(j)
 
 
@@ -158,13 +158,11 @@ def test_dry_run_prints_the_plan_only_when_the_checks_pass(tmp_path, capsys, mon
 
 
 # adapters
-def test_the_real_adapters_refuse_to_pretend():
+def test_creating_pods_through_the_api_is_not_implemented_and_the_key_stays_hidden():
     client = adapters.RestRunpodClient("rpa_SECRETKEY")
     assert "SECRETKEY" not in repr(client)
-    with pytest.raises(NotImplementedError):
+    with pytest.raises(adapters.AdapterError, match="RunPod console"):
         client.create_pod(None)  # type: ignore[arg-type]
-    with pytest.raises(NotImplementedError):
-        adapters.OpenSshSessionFactory(Path("k")).open(Pod("p", "n", "running"))
 
 
 def test_job_and_plan_carry_stop_after(tmp_path):
