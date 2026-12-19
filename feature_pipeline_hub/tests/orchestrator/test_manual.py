@@ -147,3 +147,23 @@ def test_a_login_failure_says_what_to_check_without_naming_any_secret(tmp_path):
     bad.chmod(0o755)
     with pytest.raises(OSError, match="ssh-add"):
         OpenSshSessionFactory(key, ssh=str(bad)).open(Pod("p", "n", "running", "203.0.113.7", 40022))
+
+
+# ── reading the pod's output ─────────────────────────────────────────────────
+
+from feature_pipeline.orchestrator.run import parse_event_line  # noqa: E402
+
+
+@pytest.mark.parametrize("line,name", [
+    ('{"event": "phase", "name": "precache"}', "phase"),
+    ('  {"event": "probe", "mbps": 12.5}  ', "probe"),
+    ('Fetching 40 files: 100%|██████████| 40/40\r{"event": "phase", "name": "precache"}', "phase"),
+    ('\r 37%|███▋      | 3/8 [00:01<00:02]\r\r{"event": "stopped", "after": "precache"}', "stopped"),
+])
+def test_an_event_is_found_even_with_a_progress_bar_glued_in_front(line, name):
+    assert parse_event_line(line)["event"] == name  # type: ignore[index]
+
+
+@pytest.mark.parametrize("line", ["", "plain text", "{not json", '{"event": broken', '["event"]', "100%|███| 3/3"])
+def test_output_that_is_not_an_event_is_ignored(line):
+    assert parse_event_line(line) is None

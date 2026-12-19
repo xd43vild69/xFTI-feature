@@ -220,6 +220,9 @@ def run_job(
     for d in (paths.workdir, paths.shm, paths.out, paths.runs):
         d.mkdir(parents=True, exist_ok=True)
     paths.shm.chmod(0o700)
+    # A pod reused after a failed run still holds that run's traceback; sealing it again would report
+    # a failure that this run did not have.
+    (paths.out / "entrypoint.log").unlink(missing_ok=True)
 
     def left() -> float:
         return max(0.0, deadline - clock())

@@ -107,6 +107,23 @@ class _Attempt:
     notes: list[str] = field(default_factory=list)
 
 
+def parse_event_line(line: str) -> dict[str, object] | None:
+    """The pod's JSON event in one line of its output, or None.
+
+    Progress bars write with carriage returns and no newline, so the next event can arrive with
+    that residue glued in front of it; the event is found by where it starts, not by the line's first
+    character. Anything that is not an event is ignored: it may be a download's chatter.
+    """
+    start = line.find('{"event"')
+    if start < 0:
+        return None
+    try:
+        event = json.loads(line[start:].strip())
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) else None
+
+
 def _wait_ready(client: RunpodClient, pod: Pod, d: Deps) -> Pod:
     start = d.clock()
     while d.clock() - start < d.ready_timeout_seconds:
@@ -145,14 +162,8 @@ def _stage_and_run(session: RemoteSession, config: RemoteRunConfig, bundle: Bund
         raise OrchestrationError(f"bootstrap failed (exit {code}); last output: " + " | ".join(tail))
 
     def on_line(line: str) -> None:
-        line = line.strip()
-        if not line.startswith("{"):
-            return
-        try:
-            event = json.loads(line)
-        except ValueError:
-            return
-        if isinstance(event, dict):
+        event = parse_event_line(line)
+        if event is not None:
             events.lines.append(event)
             d.on_event(event)
 

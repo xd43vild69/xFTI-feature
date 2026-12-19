@@ -343,3 +343,13 @@ def test_an_unexpected_download_error_is_reported_and_its_traceback_comes_back_s
     assert "RuntimeError" in log and "connection failed" in log
     assert TOKEN not in log and "AGE-SECRET-KEY" not in log and "<redacted>" in log
     assert TOKEN not in stdout and "AGE-SECRET-KEY" not in stdout
+
+
+def test_a_traceback_left_by_an_earlier_run_on_the_same_pod_is_not_sealed_again(tmp_path):
+    env, paths = _setup(tmp_path)
+    paths.out.mkdir(parents=True, exist_ok=True)
+    (paths.out / "entrypoint.log").write_text("ModuleNotFoundError from the previous attempt")
+    assert _go(env, paths, Recorder()) == 0
+    report = SealedOutput.from_json((paths.sealed / "report.json").read_text())
+    got = receive_output(paths.sealed / "result.age", report, tmp_path / "id", tmp_path / "local", decryptor=plain_decrypt)
+    assert "entrypoint.log" not in got.files

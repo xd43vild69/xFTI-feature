@@ -110,6 +110,7 @@ def entrypoint_command() -> str:
         "XFTI_WORKER_PYTHON": f"{REMOTE_VENV}/bin/python",
         "PYTHONPATH": f"{REMOTE_CODE}/src",
         "XFTI_WORKERS_DIR": f"{REMOTE_CODE}/workers",
+        "HF_HUB_DISABLE_PROGRESS_BARS": "1",  # bars write without newlines and garble the event stream
     }
     assignments = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
     # The venv's interpreter, not the system's: the entrypoint downloads the models itself (huggingface_hub),

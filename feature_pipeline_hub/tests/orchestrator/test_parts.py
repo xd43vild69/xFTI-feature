@@ -135,6 +135,7 @@ def test_the_entrypoint_runs_with_the_venv_interpreter_that_has_huggingface_hub(
     cmd = job.entrypoint_command()
     assert " /workspace/venv/bin/python -m feature_pipeline.pod.entrypoint" in cmd
     assert "python3" not in cmd
+    assert "HF_HUB_DISABLE_PROGRESS_BARS=1" in cmd
     requirements = (Path(job.__file__).parents[3] / "pod_runtime" / "requirements.txt").read_text()
     assert "huggingface_hub==" in requirements
 
