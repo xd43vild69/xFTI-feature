@@ -191,3 +191,31 @@ def test_an_empty_result_folder_is_fine(tmp_path):
     (tmp_path / "out" / "test-001").mkdir()
     report = run_preflight(load_config(cfg), offline=True)
     assert "output.dest" not in _ids(report, "fail")
+
+
+def _runpod_checks(tmp_path, status):
+    from feature_pipeline.infrastructure.remote_checks import check_runpod
+
+    config = load_config(_write(tmp_path))
+    seen = []
+
+    def http(url, headers):
+        seen.append((url, headers))
+        return HttpResponse(status, b"[]")
+
+    out = check_runpod(config, {config.runpod.api_key_env: "rpa_x"}, http)
+    return seen, out
+
+
+def test_the_runpod_check_calls_the_live_v2_api_with_a_bearer_key(tmp_path):
+    seen, out = _runpod_checks(tmp_path, 200)
+    url, headers = seen[0]
+    assert url.startswith("https://api.runpod.io/v2/pods")  # rest.runpod.io/v1 does not exist
+    assert headers["Authorization"] == "Bearer rpa_x"
+    assert out[0].id == "runpod.api" and out[0].status == "ok"
+
+
+@pytest.mark.parametrize("status,fragment", [(401, "rejected"), (403, "cannot list pods")])
+def test_the_runpod_check_tells_a_bad_key_from_a_key_without_permission(tmp_path, status, fragment):
+    _, out = _runpod_checks(tmp_path, status)
+    assert out[0].status == "fail" and fragment in out[0].message

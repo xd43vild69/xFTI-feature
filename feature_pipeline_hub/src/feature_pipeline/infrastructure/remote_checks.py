@@ -25,7 +25,7 @@ IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 MIN_OUTPUT_FREE_BYTES = 1 * 1024**3
 
 HF_API = "https://huggingface.co/api"
-RUNPOD_REST = "https://rest.runpod.io/v1"
+RUNPOD_API = "https://api.runpod.io/v2"  # REST v1 (rest.runpod.io) no longer exists; verified 2026-12-19
 
 
 @dataclass(frozen=True)
@@ -260,11 +260,15 @@ def check_runpod(config: RemoteRunConfig, env: dict[str, str], http: HttpGet) ->
     if not key:
         return []
     try:
-        r = http(f"{RUNPOD_REST}/pods", _bearer(key))
+        r = http(f"{RUNPOD_API}/pods?limit=1", _bearer(key))  # the scope a run needs: pods:read
     except OSError:
         return [_unreachable("runpod.api", "RunPod")]
-    if r.status in (401, 403):
-        return [fail("runpod.api", "network", f"RunPod rejected the API key (HTTP {r.status})")]
+    if r.status == 401:
+        return [fail("runpod.api", "network", "RunPod rejected the API key (HTTP 401)",
+                     "create a new key in RunPod > Settings > API Keys and run `secrets set RUNPOD_API_KEY`")]
+    if r.status == 403:
+        return [fail("runpod.api", "network", "the API key is valid but cannot list pods (HTTP 403)",
+                     "give the key the pods read/write permission in RunPod > Settings > API Keys")]
     if r.status != 200:
         return [fail("runpod.api", "network", f"RunPod answered HTTP {r.status}")]
     return [
