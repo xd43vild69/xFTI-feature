@@ -232,3 +232,19 @@ def test_a_broken_defaults_file_counts_as_nothing_remembered(tmp_path):
     bad = tmp_path / "d.toml"
     bad.write_text("this is = = not toml")
     assert load_defaults(bad) == {} and load_defaults(tmp_path / "missing.toml") == {}
+
+
+def test_the_check_at_the_end_of_init_finds_tokens_kept_with_secrets_set(tmp_path, capsys, monkeypatch):
+    from feature_pipeline.cli.remote import main
+    from feature_pipeline.infrastructure.remote_secrets import save_secret
+
+    monkeypatch.setattr("feature_pipeline.infrastructure.remote_checks.shutil.which", lambda _: "/usr/bin/x")
+    monkeypatch.setattr("feature_pipeline.application.remote_init.subprocess.run", fake_run)  # no real age here
+    defaults = _home(tmp_path)
+    monkeypatch.setattr("feature_pipeline.cli.remote.DEFAULTS_FILE", defaults)
+    secrets = tmp_path / "s.toml"
+    save_secret(secrets, "HF_TOKEN", "hf_" + "a" * 30)
+    save_secret(secrets, "RUNPOD_API_KEY", "rpa_" + "c" * 30)
+    code = main(["init", str(tmp_path / "r.toml")], prompter=Script([]), environ={}, secrets_path=secrets)
+    out = capsys.readouterr().out
+    assert code == 0 and "env.HF_TOKEN: HF_TOKEN is set" in out and "[FAIL] env." not in out

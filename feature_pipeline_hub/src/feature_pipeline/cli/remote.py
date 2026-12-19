@@ -219,7 +219,12 @@ def main(
         except (InitAborted, KeyboardInterrupt, EOFError) as e:
             print(f"stopped: {e}" if str(e) else "stopped", file=sys.stderr)
             return 1
-        print(format_report(run_preflight(config, offline=True)))
+        # The tokens kept with `secrets set` count here too, without asking for any that are missing.
+        try:
+            init_env = _environment(config, env_now, secrets_path, None, None)
+        except SecretsError:
+            init_env = dict(env_now)
+        print(format_report(run_preflight(config, offline=True, env=init_env)))
         return 0
 
     try:
