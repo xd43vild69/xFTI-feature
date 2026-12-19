@@ -178,3 +178,7 @@ desktop.ini
 # non-HFS volumes, so they show up shadowing source files (e.g. ._gallery.py).
 ._*
 .smbdelete*
+
+# Remote-run config: paths of this machine, kept out of version control
+remote.toml
+**/remote.toml
