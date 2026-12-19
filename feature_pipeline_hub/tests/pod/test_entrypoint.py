@@ -353,3 +353,27 @@ def test_a_traceback_left_by_an_earlier_run_on_the_same_pod_is_not_sealed_again(
     report = SealedOutput.from_json((paths.sealed / "report.json").read_text())
     got = receive_output(paths.sealed / "result.age", report, tmp_path / "id", tmp_path / "local", decryptor=plain_decrypt)
     assert "entrypoint.log" not in got.files
+
+
+def test_a_run_on_a_reused_pod_starts_from_an_empty_output_folder(tmp_path):
+    # The trainer restores the checkpoint it finds in its output folder: an earlier run's must be gone.
+    env, paths = _setup(tmp_path)
+    (paths.out / "resume_checkpoint").mkdir(parents=True)
+    (paths.out / "resume_checkpoint" / "adapter_model.safetensors").write_bytes(b"OLD-ADAPTER")
+    (paths.out / "current_step.txt").write_text("100")
+    (paths.out / "LTX23_old_FINAL.safetensors").write_bytes(b"OLD-WEIGHTS")
+    (paths.out / "train_log.csv").write_text("step,loss\n100,0.4\n")
+
+    seen = {}
+
+    class Fresh(Recorder):
+        def run(self, script, settings, env_name, run_dir, log_path, seconds_left):
+            if script.name.startswith("train"):
+                seen["leftovers"] = sorted(p.name for p in Path(settings["output_dir"]).iterdir())
+            return super().run(script, settings, env_name, run_dir, log_path, seconds_left)
+
+    assert _go(env, paths, Fresh()) == 0
+    assert seen["leftovers"] == ["precache.log"]  # nothing from the earlier run was there for the trainer to resume
+    report = SealedOutput.from_json((paths.sealed / "report.json").read_text())
+    got = receive_output(paths.sealed / "result.age", report, tmp_path / "id", tmp_path / "local", decryptor=plain_decrypt)
+    assert "LTX23_old_FINAL.safetensors" not in got.files and "lora_step_50.safetensors" in got.files

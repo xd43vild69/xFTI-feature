@@ -191,6 +191,22 @@ def _write_status(paths: PodPaths, status: dict[str, Any]) -> None:
     tmp.replace(paths.workdir / "status.json")
 
 
+def _clear_previous_run(paths: PodPaths) -> None:
+    """Start from an empty output folder, so a reused pod never carries an earlier run into this one.
+
+    The trainer restores whatever checkpoint it finds in its output folder, so without this a second
+    run on the same pod would silently continue the first one's LoRA instead of starting from step 0;
+    its CSV logs append, and the seal would pick up the old weights and logs as if they were new.
+    """
+    if not paths.out.is_dir():
+        return
+    for child in paths.out.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
+
+
 def _wipe(paths: PodPaths) -> None:
     # Identity first: it is the only key to the dataset archive still on disk.
     paths.identity.unlink(missing_ok=True)
@@ -220,9 +236,7 @@ def run_job(
     for d in (paths.workdir, paths.shm, paths.out, paths.runs):
         d.mkdir(parents=True, exist_ok=True)
     paths.shm.chmod(0o700)
-    # A pod reused after a failed run still holds that run's traceback; sealing it again would report
-    # a failure that this run did not have.
-    (paths.out / "entrypoint.log").unlink(missing_ok=True)
+    _clear_previous_run(paths)
 
     def left() -> float:
         return max(0.0, deadline - clock())
