@@ -7,7 +7,7 @@ before extracting, so what runs there is what was built here (the same trust the
 archive gets from its manifest).
 
 Layout inside the tar (extract to /opt/xfti): src/feature_pipeline/..., workers/...,
-pod_runtime/bootstrap.sh and requirements.txt.
+pod_runtime/bootstrap.sh, ensure_age.sh and requirements.txt.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ BUNDLE_SPEC: tuple[str, ...] = (
     "workers/train_ltx23_worker.py",
     "workers/ltx23/*.py",
     "pod_runtime/bootstrap.sh",
+    "pod_runtime/ensure_age.sh",
     "pod_runtime/requirements.txt",
     "pod_runtime/requirements.lock",  # optional: present once hashes are generated
 )

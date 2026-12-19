@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prepare the Python environment on a fresh pod. Run once, after the code bundle is
+# Prepare the pod: age, then the Python environment. Run once, after the code bundle is
 # extracted to /opt/xfti and its SHA-256 has been checked by the orchestrator.
 #
 # It reads no secret and writes no data: it only installs packages. Everything that can
@@ -19,6 +19,9 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV="${XFTI_VENV:-/workspace/venv}"
 PYTHON="${XFTI_PYTHON:-python3}"
 export PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_INPUT=1
+
+# age first: nothing is encrypted or decrypted without it, and it is cheaper to stop here.
+bash "$HERE/ensure_age.sh"
 
 if [ -n "${XFTI_REQUIREMENTS:-}" ]; then
     REQ="$XFTI_REQUIREMENTS"

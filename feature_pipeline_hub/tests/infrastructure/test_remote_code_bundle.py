@@ -74,7 +74,8 @@ def test_the_workers_local_imports_are_in_the_bundle():
 
 @pytest.mark.skipif(not shutil.which("bash"), reason="bash not available")
 def test_bootstrap_script_is_valid_shell():
-    assert subprocess.run(["bash", "-n", str(ROOT / "pod_runtime" / "bootstrap.sh")]).returncode == 0
+    for script in ("bootstrap.sh", "ensure_age.sh"):
+        assert subprocess.run(["bash", "-n", str(ROOT / "pod_runtime" / script)]).returncode == 0
 
 
 def test_hidden_files_such_as_macos_resource_forks_are_never_bundled(tmp_path):
@@ -86,7 +87,7 @@ def test_hidden_files_such_as_macos_resource_forks_are_never_bundled(tmp_path):
     for f in ("src/feature_pipeline/__init__.py", "src/feature_pipeline/infrastructure/__init__.py",
               "src/feature_pipeline/infrastructure/remote_package.py", "src/feature_pipeline/infrastructure/remote_output.py",
               "workers/_telemetry.py", "workers/precache_ltx23_worker.py", "workers/train_ltx23_worker.py",
-              "pod_runtime/bootstrap.sh", "pod_runtime/requirements.txt"):
+              "pod_runtime/bootstrap.sh", "pod_runtime/ensure_age.sh", "pod_runtime/requirements.txt"):
         (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / f).write_text("")
     assert not [f for f in resolve_files(tmp_path) if "/._" in f]
