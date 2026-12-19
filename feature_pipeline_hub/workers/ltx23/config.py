@@ -58,6 +58,7 @@ DEFAULTS: dict[str, Any] = {
     "lora_key_prefix": "diffusion_model.",
     "low_vram_12gb": True,
     "activation_offload": True,
+    "gradient_checkpointing": True,  # False trades VRAM for ~25-33% less compute per step
     "loss_chunk_elements": 2000000,
     "timestep_sampling": "shifted_logit_normal",  # official ltx-trainer default; mean follows token count
     "timestep_shift": 1.0,
@@ -131,6 +132,7 @@ class LTX23TrainConfig:
     lora_key_prefix: str
     low_vram_12gb: bool
     activation_offload: bool
+    gradient_checkpointing: bool
     loss_chunk_elements: int
     timestep_sampling: str
     timestep_shift: float
@@ -278,6 +280,7 @@ def load_config(
         lora_key_prefix=str(_cfg_get(sources, "lora_key_prefix", DEFAULTS["lora_key_prefix"])),
         low_vram_12gb=_cfg_bool(sources, "low_vram_12gb", DEFAULTS["low_vram_12gb"]),
         activation_offload=_cfg_bool(sources, "activation_offload", DEFAULTS["activation_offload"]),
+        gradient_checkpointing=_cfg_bool(sources, "gradient_checkpointing", DEFAULTS["gradient_checkpointing"]),
         loss_chunk_elements=int(_cfg_get(sources, "loss_chunk_elements", DEFAULTS["loss_chunk_elements"])),
         timestep_sampling=_cfg_choice(sources, "timestep_sampling", log),
         timestep_shift=float(_cfg_get(sources, "timestep_shift", DEFAULTS["timestep_shift"])),

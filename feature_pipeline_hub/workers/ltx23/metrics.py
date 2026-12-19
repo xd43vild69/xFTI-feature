@@ -21,6 +21,18 @@ TRAIN_COLUMNS = [
     "vram_peak_gb",
 ]
 
+PHASE_COLUMNS = [
+    "step",
+    "micro_steps",
+    "prep_s",
+    "forward_s",
+    "backward_s",
+    "optimizer_s",
+    "wall_s",
+    "gpu_busy_pct",
+    "vram_peak_gb",
+]
+
 CHECKPOINT_COLUMNS = [
     "step",
     "reason",
@@ -108,6 +120,56 @@ class TrainLog:
             f"{grad_norm:.6f}",
             f"{lr:.8e}",
             f"{secs:.3f}",
+            f"{vram_peak_gb:.2f}",
+        ])
+        self._file.flush()
+
+    def close(self) -> None:
+        if not self._file.closed:
+            self._file.close()
+
+
+class PhaseLog:
+    """One row per optimizer update in phase_log.csv: where the GPU time of the window went.
+
+    Separate from train_log.csv for the same reason checkpoint_log.csv is. The seconds are
+    CUDA-event durations, so they count GPU time only; `wall_s` is the host clock for the
+    same window, and `gpu_busy_pct` (their ratio) is what the idle share is read from.
+    """
+
+    def __init__(self, output_dir: str) -> None:
+        self.path = os.path.join(output_dir, "phase_log.csv")
+        exists = os.path.exists(self.path)
+        os.makedirs(output_dir, exist_ok=True)
+        self._file: IO[str] = open(self.path, "a", newline="", encoding="utf-8")
+        self._writer = csv.writer(self._file)
+        if not exists:
+            self._writer.writerow(PHASE_COLUMNS)
+            self._file.flush()
+
+    def write_row(
+        self,
+        *,
+        step: int,
+        micro_steps: int,
+        prep_s: float,
+        forward_s: float,
+        backward_s: float,
+        optimizer_s: float,
+        wall_s: float,
+        vram_peak_gb: float = 0.0,
+    ) -> None:
+        busy = prep_s + forward_s + backward_s + optimizer_s
+        busy_pct = 100.0 * busy / wall_s if wall_s > 0 else 0.0
+        self._writer.writerow([
+            step,
+            micro_steps,
+            f"{prep_s:.3f}",
+            f"{forward_s:.3f}",
+            f"{backward_s:.3f}",
+            f"{optimizer_s:.3f}",
+            f"{wall_s:.3f}",
+            f"{busy_pct:.1f}",
             f"{vram_peak_gb:.2f}",
         ])
         self._file.flush()

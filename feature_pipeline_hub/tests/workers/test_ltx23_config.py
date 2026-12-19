@@ -49,3 +49,13 @@ def test_config_is_frozen(tmp_path: Path) -> None:
     cfg = load_config(project_root=str(tmp_path))
     with pytest.raises(Exception):
         cfg.lr = 1e-3  # type: ignore[misc]
+
+
+def test_gradient_checkpointing_defaults_on_and_can_be_turned_off(tmp_path: Path) -> None:
+    on = load_config(settings_path=str(tmp_path / "none.json"), project_root=str(tmp_path))
+    assert on.gradient_checkpointing is True
+
+    f = tmp_path / "train_settings.json"
+    f.write_text(json.dumps({"gradient_checkpointing": False}), encoding="utf-8")
+    off = load_config(settings_path=str(f), project_root=str(tmp_path))
+    assert off.gradient_checkpointing is False

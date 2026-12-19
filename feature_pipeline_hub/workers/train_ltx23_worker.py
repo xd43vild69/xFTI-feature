@@ -45,7 +45,7 @@ from ltx23.math_ops import (
     patch_video_latent,
     sample_continuous_sigma,
 )
-from ltx23.metrics import TrainLog, format_progress, smooth
+from ltx23.metrics import PhaseLog, TrainLog, format_progress, smooth
 from ltx23.quantization import (
     activation_offload_context,
     cast_frozen_to_bf16,
@@ -123,7 +123,9 @@ def main() -> None:
     transformer.to("cuda")
 
     enable_memory_efficient_attention(transformer)
-    if hasattr(transformer, "enable_gradient_checkpointing"):
+    if not cfg.gradient_checkpointing:
+        print("Gradient checkpointing desactivado (más VRAM, menos cómputo).")
+    elif hasattr(transformer, "enable_gradient_checkpointing"):
         try:
             transformer.enable_gradient_checkpointing()
             print("✓ Gradient checkpointing activado.")
@@ -171,6 +173,11 @@ def main() -> None:
     optimizer.zero_grad(set_to_none=True)
 
     train_log = TrainLog(cfg.output_dir)
+    phase_log = PhaseLog(cfg.output_dir)
+    # CUDA events: timing is read back at the update, where the loss sync already happens,
+    # so measuring adds no synchronisation of its own.
+    window_events: list[tuple[torch.cuda.Event, ...]] = []
+    window_wall0 = time.time()
     running_loss = 0.0
     counted_steps = 0
     avg_step_sec = 0.0
@@ -188,6 +195,8 @@ def main() -> None:
             last_step_executed = step
             t0 = time.time()
 
+            ev_start = torch.cuda.Event(enable_timing=True)
+            ev_start.record()
             entry = dataset.sample()
 
             video_clean = entry["video"].to("cuda", dtype=torch.bfloat16, non_blocking=True)
@@ -283,6 +292,8 @@ def main() -> None:
                 "return_dict": False,
             }
 
+            ev_prep = torch.cuda.Event(enable_timing=True)
+            ev_prep.record()
             with activation_offload_context(cfg.activation_offload):
                 output = model(**forward_kwargs)
 
@@ -324,8 +335,13 @@ def main() -> None:
                     chunk_elements=cfg.loss_chunk_elements,
                 )
 
+            ev_fwd = torch.cuda.Event(enable_timing=True)
+            ev_fwd.record()
             scaled_loss = loss / cfg.grad_accum_steps
             scaled_loss.backward()
+            ev_bwd = torch.cuda.Event(enable_timing=True)
+            ev_bwd.record()
+            window_events.append((ev_start, ev_prep, ev_fwd, ev_bwd))
             window_losses_gpu.append(loss.detach())
 
             grad_norm = 0.0
@@ -339,11 +355,28 @@ def main() -> None:
                     counted_steps += 1
                 step_loss = sum(window_vals) / len(window_vals)
 
+                ev_opt0 = torch.cuda.Event(enable_timing=True)
+                ev_opt0.record()
                 grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, cfg.max_grad_norm).item())
                 for group in optimizer.param_groups:
                     group["lr"] = current_lr
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
+                ev_opt1 = torch.cuda.Event(enable_timing=True)
+                ev_opt1.record()
+                ev_opt1.synchronize()
+                phase_log.write_row(
+                    step=step,
+                    micro_steps=len(window_events),
+                    prep_s=sum(a.elapsed_time(b) for a, b, _, _ in window_events) / 1000.0,
+                    forward_s=sum(b.elapsed_time(c) for _, b, c, _ in window_events) / 1000.0,
+                    backward_s=sum(c.elapsed_time(d) for _, _, c, d in window_events) / 1000.0,
+                    optimizer_s=ev_opt0.elapsed_time(ev_opt1) / 1000.0,
+                    wall_s=time.time() - window_wall0,
+                    vram_peak_gb=torch.cuda.max_memory_allocated() / (1024**3),
+                )
+                window_events.clear()
+                window_wall0 = time.time()
 
                 train_log.write_row(
                     step=step,
@@ -371,6 +404,7 @@ def main() -> None:
 
             if cfg.save_every > 0 and step % cfg.save_every == 0:
                 ckpt_mgr.save(model, optimizer, step, reason="periodic")
+                window_wall0 = time.time()  # a save is not training time
 
         if window_losses_gpu:
             for v in torch.stack(window_losses_gpu).tolist():
@@ -392,6 +426,7 @@ def main() -> None:
 
     finally:
         train_log.close()
+        phase_log.close()
         ckpt_mgr.close()
 
 

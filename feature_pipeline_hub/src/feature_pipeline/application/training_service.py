@@ -150,6 +150,7 @@ class LTX23TrainingConfig(BaseModel):
     use_audio_loss: bool = False
     low_vram_12gb: bool = True
     activation_offload: bool = True
+    gradient_checkpointing: bool = True
     loss_chunk_elements: int = 2000000
     lora_key_prefix: str = "diffusion_model."
     preview_every: int = 0
