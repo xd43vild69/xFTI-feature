@@ -65,6 +65,8 @@ class DatasetSection(_Strict):
 
 class OutputSection(_Strict):
     dir: str
+    # Fetch each LoRA as the trainer writes it, not only the sealed result at the end.
+    stream_checkpoints: bool = True
 
 
 class CryptoSection(_Strict):

@@ -41,6 +41,7 @@ from feature_pipeline.infrastructure.remote_package import (
 )
 from feature_pipeline.orchestrator import job as jobmod
 from feature_pipeline.orchestrator.audit import AuditRecord, append_record
+from feature_pipeline.orchestrator.checkpoints import CheckpointFetcher
 from feature_pipeline.orchestrator.destroy import destroy_and_confirm
 from feature_pipeline.orchestrator.interfaces import Events, Pod, RemoteSession, RunpodClient, SessionFactory
 from feature_pipeline.orchestrator.watchdog import Watchdog
@@ -147,7 +148,8 @@ def _remote(session: RemoteSession, command: str, what: str, *, stdin_text: str 
 
 
 def _stage_and_run(session: RemoteSession, config: RemoteRunConfig, bundle: Bundle, archive: Path,
-                   envelope: str, events: Events, d: Deps, watchdog: Watchdog | None) -> int:
+                   envelope: str, events: Events, d: Deps, watchdog: Watchdog | None,
+                   fetcher: CheckpointFetcher | None = None) -> int:
     _remote(session, jobmod.prepare_command(), "preparing the pod")
     session.upload(bundle.path, jobmod.REMOTE_BUNDLE)
 
@@ -170,6 +172,8 @@ def _stage_and_run(session: RemoteSession, config: RemoteRunConfig, bundle: Bund
         if event is not None:
             events.lines.append(event)
             d.on_event(event)
+            if fetcher is not None:
+                fetcher.submit(event)
 
     # The pod's own limit starts now, not at creation: move the local timer with it.
     if watchdog is not None:
@@ -295,6 +299,7 @@ def _one_attempt(config: RemoteRunConfig, d: Deps, attempt: int, bundle: Bundle,
     session: RemoteSession | None = None
     started = d.clock()
     out = _Attempt("error", events)
+    stream_notes: list[str] = []
     try:
         pod = d.client.create_pod(jobmod.pod_spec(config, attempt))
         if d.manage_pods:
@@ -302,7 +307,21 @@ def _one_attempt(config: RemoteRunConfig, d: Deps, attempt: int, bundle: Bundle,
                                 poll_seconds=d.watchdog_poll_seconds).start()
         pod = _wait_ready(d.client, pod, d)
         session = d.sessions.open(pod)
-        code = _stage_and_run(session, config, bundle, archive, envelope, events, d, watchdog)
+        fetcher = None
+        if config.output.stream_checkpoints:
+            fetcher = CheckpointFetcher(
+                session, identity, dest.with_name(dest.name + ".checkpoints"), workdir, d.decryptor,
+                attempts=d.download_attempts, sleep=d.sleep, retry_seconds=d.poll_seconds, on_event=d.on_event)
+        try:
+            code = _stage_and_run(session, config, bundle, archive, envelope, events, d, watchdog, fetcher)
+        finally:
+            if fetcher is not None:
+                fetcher.close()  # the announced checkpoints land before the final download starts
+                if fetcher.received:
+                    saved_in = dest.with_name(dest.name + ".checkpoints")
+                    stream_notes.append(f"{len(fetcher.received)} LoRA checkpoint(s) were downloaded during training "
+                                        f"into {saved_in}")
+                stream_notes.extend(fetcher.problems)
 
         if code in RETRYABLE:
             out = _Attempt(RETRYABLE[code], events, notes=[f"attempt {attempt}: {RETRYABLE[code]}"])
@@ -341,5 +360,6 @@ def _one_attempt(config: RemoteRunConfig, d: Deps, attempt: int, bundle: Bundle,
         if pod is not None and not out.keep_pod and d.manage_pods:
             if not destroy_and_confirm(d.client, pod.id, sleep=d.sleep):
                 out.notes.append(f"pod {pod.id} COULD NOT BE CONFIRMED DESTROYED; run `sweep` now")
+    out.notes += stream_notes
     hours = (d.clock() - started) / 3600
     return out, pod, hours * (pod.cost_per_hour if pod else 0.0)

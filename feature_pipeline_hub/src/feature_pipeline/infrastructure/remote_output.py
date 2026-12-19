@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import struct
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -43,6 +44,40 @@ def select_output_files(output_dir: Path, *, latest_only: bool = False) -> list[
         weights = weights[-1:]
     logs = [p for p in top if p.suffix.lower() in LOG_SUFFIXES]
     return sorted(weights + logs)
+
+
+MAX_SAFETENSORS_HEADER = 100 * 1024 * 1024
+
+
+def weights_complete(path: Path) -> bool:
+    """True when `path` is a whole safetensors file, not one the trainer is still writing.
+
+    The header lists where each tensor ends, so a complete file is exactly 8 + header + the
+    largest end offset bytes long; a file caught mid-write is shorter.
+    """
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            prefix = f.read(8)
+            if len(prefix) < 8:
+                return False
+            (header_len,) = struct.unpack("<Q", prefix)
+            if header_len <= 0 or header_len > MAX_SAFETENSORS_HEADER or header_len > size - 8:
+                return False
+            header = json.loads(f.read(header_len))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(header, dict):
+        return False
+    end = 0
+    for key, info in header.items():
+        if key == "__metadata__":
+            continue
+        offsets = info.get("data_offsets") if isinstance(info, dict) else None
+        if not (isinstance(offsets, list) and len(offsets) == 2 and all(isinstance(x, int) for x in offsets)):
+            return False
+        end = max(end, offsets[1])
+    return bool(size == 8 + header_len + end)
 
 
 @dataclass(frozen=True)
@@ -83,6 +118,19 @@ def seal_outputs(
         raise PackageError("the run produced no LoRA weights to seal")
     digest, _ = write_archive(output_dir, files, recipient, dest, encryptor=encryptor)
     return SealedOutput(dest.name, dest.stat().st_size, sha256_file(dest), digest, len(files))
+
+
+def seal_weights(
+    output_dir: Path,
+    weights: Path,
+    recipient: str,
+    dest: Path,
+    *,
+    encryptor: Encryptor = age_encrypt,
+) -> SealedOutput:
+    """Runs on the pod while training: seal ONE finished checkpoint, so it can be fetched early."""
+    digest, _ = write_archive(output_dir, [weights], recipient, dest, encryptor=encryptor)
+    return SealedOutput(dest.name, dest.stat().st_size, sha256_file(dest), digest, 1)
 
 
 @dataclass(frozen=True)

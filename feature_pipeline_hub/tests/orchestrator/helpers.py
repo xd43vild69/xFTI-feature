@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import shutil
+import struct
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -30,6 +31,12 @@ def plain_encrypt(recipient, out_path):
 def plain_decrypt(identity_path, archive):
     with archive.open("rb") as f:
         yield f
+
+
+def safetensors_bytes(payload: bytes = b"\x01" * 16) -> bytes:
+    """A minimal, complete safetensors file: one uint8 tensor holding `payload`."""
+    header = json.dumps({"w": {"dtype": "U8", "shape": [len(payload)], "data_offsets": [0, len(payload)]}}).encode()
+    return struct.pack("<Q", len(header)) + header + payload
 
 
 def make_config(tmp: Path, stop_after: str = "full", **runpod) -> RemoteRunConfig:
@@ -97,6 +104,8 @@ class FakeSession:
     def _remote(self, remote: str) -> Path:
         mapping = {"/workspace/in/dataset.age": self.paths.archive, "/tmp/xfti.tar": self.root / "xfti.tar",
                    "/workspace/sealed/result.age": self.paths.sealed / "result.age"}
+        if remote.startswith("/workspace/sealed/ckpt-"):
+            return self.paths.sealed / remote.rsplit("/", 1)[1]
         return mapping[remote]
 
     def host_fingerprint(self):
@@ -150,6 +159,8 @@ class FakeSession:
             out = Path(settings.get("output_dir", log_path.parent))
             log_path.write_text("log")
             if script.name.startswith("train"):
+                for name, payload in self.b.checkpoints:
+                    (out / name).write_bytes(safetensors_bytes(payload))
                 (out / "lora_final.safetensors").write_bytes(b"LORA-WEIGHTS" * 100)
             return WorkerResult(self.b.train_exit if script.name.startswith("train") else 0)
 
@@ -170,6 +181,7 @@ class Behavior:
     def __init__(self, **kw):
         self.exit_codes: dict[int, int] = {}
         self.train_exit = 0
+        self.checkpoints: list[tuple[str, bytes]] = []  # (name, payload) the fake trainer exports
         self.bootstrap_exit = 0
         self.bundle_mismatch = False
         self.upload_error = False

@@ -38,6 +38,7 @@ from feature_pipeline.infrastructure.remote_package import (
     extract_archive,
     manifest_digest,
 )
+from feature_pipeline.pod.checkpoint_ship import CheckpointShipper
 from feature_pipeline.pod.env_report import evaluate, gather_env
 from feature_pipeline.pod.model_plan import Download, precache_downloads, train_downloads
 from feature_pipeline.pod.network_probe import ProbeError, ProbeReport, run_probe
@@ -308,8 +309,16 @@ def run_job(
             downloader(item, paths.model, env.hf_token)
 
         phase("train")
-        r = runner(workers_dir / "train_ltx23_worker.py", {**job["train"], **shared, "output_dir": str(paths.out)},
-                   "TRAIN_SETTINGS_PATH", paths.runs / "train", paths.out / "train.log", left())
+        shipper = None
+        if job.get("stream_checkpoints"):
+            shipper = CheckpointShipper(paths.out, paths.sealed, job["recipient"], _emit, encryptor=encryptor)
+            shipper.start()
+        try:
+            r = runner(workers_dir / "train_ltx23_worker.py", {**job["train"], **shared, "output_dir": str(paths.out)},
+                       "TRAIN_SETTINGS_PATH", paths.runs / "train", paths.out / "train.log", left())
+        finally:
+            if shipper is not None:
+                shipper.stop()
         if r.timed_out or r.exit_code != 0:
             outcome["timed_out"] = r.timed_out
             raise _PhaseFailed("train", r)

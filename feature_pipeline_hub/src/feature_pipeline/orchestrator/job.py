@@ -21,7 +21,8 @@ REMOTE_CODE = "/opt/xfti"
 REMOTE_ARCHIVE_DIR = "/workspace/in"
 REMOTE_ARCHIVE = f"{REMOTE_ARCHIVE_DIR}/dataset.age"
 REMOTE_VENV = "/workspace/venv"
-REMOTE_SEALED = "/workspace/sealed/result.age"
+REMOTE_SEALED_DIR = "/workspace/sealed"
+REMOTE_SEALED = f"{REMOTE_SEALED_DIR}/result.age"
 MIN_FREE_DISK_FRACTION = 0.7
 # The local timer is the last resort, so it must not fire before the pod has had its own limit,
 # the trainer's checkpoint grace (180 s) and time to seal and for us to download. It starts from
@@ -74,6 +75,7 @@ def build_job(config: RemoteRunConfig, dataset_digest: str) -> dict[str, Any]:
         "precache": precache,
         "train": train,
         "stop_after": config.run.stop_after,
+        "stream_checkpoints": config.output.stream_checkpoints,
         "check_env": True,
         # The disk we pay for should be mostly free on arrival; a pod that is not is a bad host.
         "min_ram_gb": config.runpod.min_ram_gb if config.run.stop_after == "full" else 0,

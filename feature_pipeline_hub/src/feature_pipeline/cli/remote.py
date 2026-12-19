@@ -159,10 +159,11 @@ def _show_event(event: dict[str, object]) -> None:
             if isinstance(problem, dict):
                 print(f"  pod:   [{problem.get('level')}] {problem.get('message')}")
         return
-    if name not in ("phase", "dataset", "probe", "stopped", "failed", "done", "seal_failed", "sealed"):
+    if name not in ("phase", "dataset", "probe", "stopped", "failed", "done", "seal_failed", "sealed",
+                    "checkpoint_sealed", "checkpoint_received", "checkpoint_seal_failed"):
         return
-    keys = ("name", "files", "mbps", "after", "phase", "reason", "exit_code")
-    detail = " ".join(f"{k}={event[k]}" for k in keys if k in event)
+    shown = ("name", "files", "mbps", "after", "phase", "reason", "exit_code", "index")
+    detail = " ".join(f"{k}={event[k]}" for k in shown if k in event)
     print(f"  pod: {name} {detail}".rstrip())
 
 
