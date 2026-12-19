@@ -75,3 +75,45 @@ def test_gather_reports_a_broken_probe_instead_of_raising(tmp_path):
         raise FileNotFoundError
 
     assert gather_env(tmp_path, tmp_path / "shm", python="py", run=missing)["torch_error"] == "probe failed"
+
+
+def test_ram_is_the_container_limit_not_the_hosts(tmp_path):
+    from feature_pipeline.pod.env_report import available_ram_gb
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       394813440 kB\n")  # ~376 GB host
+    cg = tmp_path / "cg"
+    cg.mkdir()
+    (cg / "memory.max").write_text(str(31 * 1024**3) + "\n")
+    assert available_ram_gb(meminfo, cg) == 31.0
+
+
+def test_ram_falls_back_to_the_host_when_nothing_limits_it(tmp_path):
+    from feature_pipeline.pod.env_report import available_ram_gb
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       33554432 kB\n")  # 32 GB
+    cg = tmp_path / "cg"
+    cg.mkdir()
+    assert available_ram_gb(meminfo, cg) == 32.0  # no cgroup files
+    (cg / "memory.max").write_text("max\n")
+    assert available_ram_gb(meminfo, cg) == 32.0
+
+
+def test_a_cgroup_v1_limit_is_read_and_its_unlimited_sentinel_ignored(tmp_path):
+    from feature_pipeline.pod.env_report import available_ram_gb
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       394813440 kB\n")
+    cg = tmp_path / "cg"
+    (cg / "memory").mkdir(parents=True)
+    (cg / "memory/memory.limit_in_bytes").write_text(str(16 * 1024**3))
+    assert available_ram_gb(meminfo, cg) == 16.0
+    (cg / "memory/memory.limit_in_bytes").write_text("9223372036854771712")
+    assert available_ram_gb(meminfo, cg) == 376.5
+
+
+def test_ram_is_unknown_when_neither_source_can_be_read(tmp_path):
+    from feature_pipeline.pod.env_report import available_ram_gb
+
+    assert available_ram_gb(tmp_path / "nope", tmp_path / "nocg") is None

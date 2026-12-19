@@ -77,14 +77,45 @@ class Problem:
     message: str
 
 
-def _meminfo_gb() -> float | None:
+def _meminfo_gb(path: Path = Path("/proc/meminfo")) -> float | None:
+    """RAM of the whole *host*. Inside a container this is not what the pod may use."""
     try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
+        for line in path.read_text().splitlines():
             if line.startswith("MemTotal:"):
                 return round(int(line.split()[1]) / 1024**2, 1)
     except (OSError, ValueError, IndexError):
         pass
     return None
+
+
+def _cgroup_limit_gb(root: Path = Path("/sys/fs/cgroup")) -> float | None:
+    """The memory the container may use, or None when it has no limit (or none can be read).
+
+    cgroup v2 keeps it in `memory.max` ("max" when unlimited); v1 in `memory/memory.limit_in_bytes`,
+    where "unlimited" is a number near 2**63. Both are treated as no limit.
+    """
+    for name in ("memory.max", "memory/memory.limit_in_bytes"):
+        try:
+            raw = (root / name).read_text().strip()
+            if raw == "max":
+                return None
+            value = int(raw)
+        except (OSError, ValueError):
+            continue
+        return round(value / 1024**3, 1) if value < 2**60 else None
+    return None
+
+
+def available_ram_gb(meminfo: Path = Path("/proc/meminfo"), cgroup: Path = Path("/sys/fs/cgroup")) -> float | None:
+    """What this process can really allocate: the smaller of the host's RAM and the container limit.
+
+    /proc/meminfo alone reported 376 GB on a pod sold with 31 GB, which would have let the
+    environment check pass for a model that needs ~48 GB in memory.
+    """
+    host, limit = _meminfo_gb(meminfo), _cgroup_limit_gb(cgroup)
+    if host is None:
+        return limit
+    return host if limit is None else min(host, limit)
 
 
 def gather_env(workdir: Path, shm: Path, python: str | None = None, run: Runner = subprocess.run) -> dict[str, Any]:
@@ -97,7 +128,8 @@ def gather_env(workdir: Path, shm: Path, python: str | None = None, run: Runner 
         info.update(json.loads(lines[-1][len(MARKER):]) if lines else {"torch_error": "probe printed nothing"})
     except (OSError, subprocess.TimeoutExpired, ValueError):
         info["torch_error"] = "probe failed"
-    info["ram_gb"] = _meminfo_gb()
+    info["ram_gb"] = available_ram_gb()
+    info["ram_host_gb"] = _meminfo_gb()
     info["disk_free_gb"] = round(shutil.disk_usage(workdir).free / 1e9, 1)
     shm.mkdir(parents=True, exist_ok=True)
     info["shm_free_gb"] = round(shutil.disk_usage(shm).free / 1e9, 2)
