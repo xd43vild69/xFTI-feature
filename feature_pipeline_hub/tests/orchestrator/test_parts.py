@@ -129,6 +129,16 @@ def test_entrypoint_command_points_at_the_bundle_and_the_venv():
     assert "XFTI_WORKER_PYTHON=/workspace/venv/bin/python" in cmd and "PYTHONPATH=/opt/xfti/src" in cmd
 
 
+def test_the_entrypoint_runs_with_the_venv_interpreter_that_has_huggingface_hub(tmp_path):
+    # It downloads the models itself, and the bootstrap installs huggingface_hub into the venv only: a bare
+    # `python3` (the system's) failed the first real run with ModuleNotFoundError.
+    cmd = job.entrypoint_command()
+    assert " /workspace/venv/bin/python -m feature_pipeline.pod.entrypoint" in cmd
+    assert "python3" not in cmd
+    requirements = (Path(job.__file__).parents[3] / "pod_runtime" / "requirements.txt").read_text()
+    assert "huggingface_hub==" in requirements
+
+
 # plan and CLI
 def test_plan_counts_the_upload_and_caps_the_cost(tmp_path):
     cfg = make_config(tmp_path, max_attempts=3, max_price_per_hour=2.0, max_runtime_hours=4)

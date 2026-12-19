@@ -112,4 +112,7 @@ def entrypoint_command() -> str:
         "XFTI_WORKERS_DIR": f"{REMOTE_CODE}/workers",
     }
     assignments = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
-    return f"{assignments} python3 -m feature_pipeline.pod.entrypoint"
+    # The venv's interpreter, not the system's: the entrypoint downloads the models itself (huggingface_hub),
+    # and that package is installed by the bootstrap into the venv only. It needs nothing beyond the
+    # standard library of its own, so the venv (which also sees the image's packages) runs it unchanged.
+    return f"{assignments} {REMOTE_VENV}/bin/python -m feature_pipeline.pod.entrypoint"
