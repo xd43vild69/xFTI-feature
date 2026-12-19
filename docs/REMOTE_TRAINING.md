@@ -9,12 +9,12 @@ Cada afirmación dice si está **medida**, **verificada en código** o es **supu
 |---|---|---|
 | Config | `domain/remote_config.py` | `RemoteRunConfig` estricto, sin secretos (solo nombres de variables de entorno y rutas) |
 | Preflight | `application/remote_preflight.py`, `infrastructure/remote_checks.py` | Niveles config → local → red (solo lectura); se detiene en el primer fallo |
-| CLI | `cli/remote.py` | `init` (asistente) y `validate [--offline]` |
+| CLI | `cli/remote.py` | `init` (asistente), `validate [--offline]` y `dry-run` (valida y muestra qué se subiría y el coste máximo) |
 | Empaquetado | `infrastructure/remote_package.py` | Lista blanca (imágenes + captions), manifiesto con SHA-256, cifrado `age` en streaming, clave efímera por run |
 | Salida | `infrastructure/remote_output.py` | El pod sella a tu clave **pública**; local verifica tamaño/hash antes de descifrar y no deja nada si falla |
 | Pod | `pod/entrypoint.py`, `pod/model_plan.py`, `pod/network_probe.py`, `pod/env_report.py` | Informa y juzga el entorno, descifra, sondea red, descarga por etapas, precache, train, sella y borra siempre |
 | Código del pod | `infrastructure/remote_code_bundle.py` | Tar determinista de una lista blanca (~180 KB, 27 archivos) con su SHA-256 |
-| Arranque | `feature_pipeline_hub/pod_runtime/bootstrap.sh`, `requirements.txt` | Crea el venv e instala dependencias; todo lo que cambia entre pruebas es una variable |
+| Arranque | `feature_pipeline_hub/pod_runtime/bootstrap.sh`, `ensure_age.sh`, `requirements.txt` | `ensure_age.sh` instala `age` si falta (la imagen no lo trae) y para si no puede; luego crea el venv e instala dependencias; todo lo que cambia entre pruebas es una variable |
 
 ```bash
 cd feature_pipeline_hub
@@ -37,13 +37,21 @@ Invariantes que los tests fijan: el pod se destruye por cualquier camino y "dest
 - **`requirements.lock` con hashes**: se genera cuando se decida el torch (`uv pip compile … --generate-hashes`); `bootstrap.sh` lo usa si existe.
 - **Borrado del text encoder tras el precache** y **sellado selectivo de checkpoints** (opciones de disco/descarga, ver abajo).
 
+## Modo smoke: parar tras el precache
+
+`[run] mode = "smoke"` + `stop_after = "precache"` valida red, entorno y cifrado sin bajar el transformer ni entrenar: la descarga pasa de ~107 GB a **~64 GB** (base sin transformer: 63,3 GB, medido). El pod sella solo los logs (sin LoRA), borra todo y termina con código 0.
+
+- Disco mínimo: **90 GB** con `stop_after = "precache"`, **150 GB** en cualquier run que entrene (`MIN_PRECACHE_DISK_GB` / `MIN_CONTAINER_DISK_GB` en `domain/remote_config.py`).
+- Un run con `mode = "full"` **no puede** parar antes: datos reales siempre se procesan hasta el final.
+- El sondeo de red cuenta solo lo que ese run va a descargar.
+
 ## Cómo se arranca un pod (lo que hará el orquestador)
 
 1. `build_bundle()` → tar + SHA-256; se sube por SSH y se **comprueba el hash en el pod antes de extraer** a `/opt/xfti`.
-2. `bash /opt/xfti/pod_runtime/bootstrap.sh`, con las variables que toque probar:
+2. `bash /opt/xfti/pod_runtime/bootstrap.sh` (primero `ensure_age.sh`), con las variables que toque probar:
    `XFTI_TORCH_SPEC`, `XFTI_TORCH_INDEX` (vacías = usar el torch de la imagen), `XFTI_VENV`, `XFTI_REQUIREMENTS`.
 3. `XFTI_WORKER_PYTHON=/workspace/venv/bin/python PYTHONPATH=/opt/xfti/src python -m feature_pipeline.pod.entrypoint`, con el envelope por stdin.
-   Claves opcionales del job: `check_env`, `min_free_disk_gb`, `min_download_mbps`, `max_download_fraction`.
+   Claves opcionales del job: `stop_after`, `check_env`, `min_free_disk_gb`, `min_download_mbps`, `max_download_fraction`.
 
 Códigos de salida del entrypoint: 0 ok, 1 fallo, 2 entrada inválida, 3 plazo agotado, **4 red lenta, 5 entorno inservible** (4 y 5 se deciden antes de la descarga grande: destruir y reintentar en otro host).
 
@@ -71,6 +79,34 @@ Códigos de salida del entrypoint: 0 ok, 1 fallo, 2 entrada inválida, 3 plazo a
 - `text_encoder_NF4/` (7,8 GB) no lo lee ninguno.
 - Ambos workers llaman a `ensure_ltx23_model_downloaded`: si faltan `model_index.json` o `index.json` descargan **todo sin filtrar**. Por eso la etapa 1 trae los dos.
 
+## Primer pod de prueba (2026-12-18, a mano, sin orquestador)
+
+RTX **A4000** (Ampere `sm_86`, 16 GB), imagen `runpod/pytorch:3.1.0-cu1281-torch280-ubuntu2404`, 100 GB de disco de contenedor, sin volumen, solo SSH, $0,26/h. Datos: ninguno sensible. El tipo de nube (Secure/Community) y spot **no se comprobaron**: no importaba para esta prueba y no vale para una con datos reales.
+
+**Medido:**
+
+| Qué | Resultado |
+|---|---|
+| Driver / CUDA del host | 595.112.07 / 13.2 (la imagen CUDA 12.8 funciona encima) |
+| torch / torchvision | `2.8.0+cu128` / `0.23.0+cu128`; `torch.cuda.is_available()` true |
+| Arquitecturas del torch de la imagen | `sm_70 75 80 86 90 100 120`: **incluye Blackwell**, no hace falta otro torch para la 5090 |
+| Python | 3.12.3 |
+| Disco `/` | overlay de 100 GB con 16 MB usados: **la imagen no cuenta** dentro del disco de contenedor |
+| `/dev/shm` | 17-18 GB libres |
+| RAM del contenedor | **34,5 GB** (cgroup); `/proc/meminfo` decía 376,5 GB (RAM del servidor) |
+| Código desde GitHub | `git clone --depth 1` correcto; el hash coincidió con el commit empujado; `import feature_pipeline.pod.entrypoint` sin instalar nada |
+| `bootstrap.sh` | **51 s**; `bootstrap: imports ok` con las versiones fijadas de `requirements.txt` sobre el torch 2.8 de la imagen |
+| Informe de entorno | sin problemas; `bnb_nf4: ok` (kernel NF4 de `bitsandbytes` 0.49.2 funcionando en la GPU) |
+| `age` | no viene en la imagen; `apt-get install age` → 1.1.1 (Ubuntu 24.04); cifrado/descifrado con nuestro código OK, y una clave distinta **no** descifra |
+| Red hacia Hugging Face (una conexión, 8 archivos de 34,65 MB) | 17,1 s para 277 MB: **~130 Mbps de media** (74-175 Mbps según archivo). Descargar ~107 GB así: ~1,8 h |
+
+**Consecuencias:**
+- `min_download_mbps = 200` **habría rechazado este pod**. Fue un supuesto mío; hay que bajarlo y medir con varias conexiones en paralelo (falta).
+- El informe de entorno leía la RAM de `/proc/meminfo` y habría aprobado un pod con 34 GB para un trabajo que necesita ~48. **Corregido**: toma el menor entre la RAM del servidor y el límite del cgroup (v1 y v2), con tests (`pod/env_report.available_ram_gb`).
+- Los pesos NF4 están partidos en **miles de archivos pequeños** (el mayor, ~35 MB; la mayoría 2-9 MB): la latencia por petición puede pesar tanto como el ancho de banda. Sin medir.
+
+**No probado todavía:** el orquestador contra RunPod, el entrypoint completo en el pod, la descarga del modelo, el precache (y cuánta RAM usa con ~34 GB) y el entrenamiento. Tampoco Blackwell: esta GPU no lo es.
+
 ## Escalera de pruebas (cambiar una sola variable cada vez)
 
 1. **GPU Ada** (p. ej. RTX 4090, misma arquitectura que la 4070 Ti), **el mismo venv exacto** (`torch 2.14.1+cu126`), ajustes de 12 GB activos, `smoke`, datos sintéticos. Valida la tubería entera sin incógnitas de cómputo.
@@ -93,16 +129,17 @@ Las ruedas de PyTorch traen su propio CUDA: la versión de CUDA de la imagen bas
 | Duda | Cómo se decide |
 |---|---|
 | Imagen base: `runpod/pytorch:3.1.0-cu1320-torch280-ubuntu2404` y variantes (CUDA 12.8.1 / 12.9.0 / 13.1.0 / 13.2.0). Preferencia: **12.8.1** (mínimo para Blackwell; más hosts; menos riesgo con `bitsandbytes`) | Paso 2 |
-| `torch 2.8.0` de la imagen **frente a `2.14.1`** del venv (¿funcionan los workers con la 2.8?) | Paso 2 |
+| `torch 2.8.0` de la imagen **frente a `2.14.1`** del venv (¿funcionan los workers con la 2.8?) | Imports, NF4 y arquitecturas OK con 2.8.0+cu128; faltan los workers reales (precache) |
 | ¿Existe `torch 2.14.1` para CUDA 12.8? | Mirar el índice de PyTorch al llegar al paso 2 |
-| `bitsandbytes 0.49.2` y `sageattention` en `sm_120` | Paso 2 |
-| Python 3.12 (Ubuntu 24.04) frente a 3.13 del venv | Paso 1 |
-| Velocidad real de descarga de RunPod (no hay cifra publicada; informes de 6 a ~100+ Mbps) | Sondeo del pod; ajustar `min_download_mbps` (200) y `max_download_fraction` (0,4), **valores puestos sin base empírica** |
+| `bitsandbytes 0.49.2` en `sm_120` (en `sm_86` funciona) y `sageattention` (no se usa) | Paso 2 |
+| ~~Python 3.12 (Ubuntu 24.04) frente a 3.13 del venv~~ | **Resuelto**: 3.12.3 instala y pasa el informe |
+| Velocidad real de descarga de RunPod | Medido **~130 Mbps** con una conexión en un pod A4000; falta en paralelo y en la 5090. Ajustar `min_download_mbps` (200: **demasiado alto**) y `max_download_fraction` (0,4, sin base empírica) |
 | Disponibilidad y precio de GPU (4090/5090) en Secure Cloud | Consola de RunPod |
-| ¿Cuenta la imagen dentro del disco de contenedor? | Primer pod |
-| Tamaño de `/dev/shm` del pod (aquí va el dataset descifrado) | Informe de entorno |
+| ~~¿Cuenta la imagen dentro del disco de contenedor?~~ | **No** (overlay de 100 GB con 16 MB usados) |
+| ~~Tamaño de `/dev/shm` del pod~~ | **17-18 GB** en el A4000; comprobar en cada host |
 | ¿Permite RunPod una API key acotada a un pod? | Documentación / consola |
 | Repo privado de HF: **ya no hace falta** (el NF4 está en HF); queda confirmar acceso con tu token | `validate` |
+| RAM del pod de la 5090 (el trainer necesita ~48 GB; el A4000 tenía 34,5 GB) | Informe de entorno; en un run que entrena, `[runpod] min_ram_gb` (48) **rechaza el pod antes de la descarga** (salida 5). Con `stop_after = "precache"` no se exige |
 | Partes del dataset que no deben salir de tu máquina | Decisión tuya; `dataset.exclude` lo soporta |
 
 ## Dónde ajustar cada cosa
@@ -118,11 +155,15 @@ Las ruedas de PyTorch traen su propio CUDA: la versión de CUDA de la imagen bas
 | Qué condiciones del entorno detienen el job | `pod/env_report.evaluate` |
 | Qué sale de tu máquina | `remote_package.list_dataset_files` y `[dataset] exclude` |
 | Qué vuelve del pod | `remote_output.select_output_files` (`RESULT_SUFFIXES`, `LOG_SUFFIXES`) |
+| RAM mínima para entrenar | `[runpod] min_ram_gb` |
+| Qué hace un fallo con el resultado parcial | `[safety] download_on_failure` (si es `false`, no se descarga y se pierde con el pod) |
+| Parar tras el precache (run de validación) | `[run] stop_after` (solo con `mode = "smoke"`) |
+| Cómo se instala `age` en el pod | `pod_runtime/ensure_age.sh` |
 | Plazo y tiempo de gracia del entrenador | `[runpod] max_runtime_hours`; `INTERRUPT_GRACE_SECONDS` en `pod/entrypoint.py` |
 
 ## Límites que siguen vigentes
 
 - RunPod no ofrece cómputo confidencial: mientras entrena, los datos están descifrados en la memoria y el disco del host. Secure Cloud reduce el riesgo, no lo elimina.
 - Esto **reduce** la exposición; no la garantiza.
-- Nada de lo del pod se ha ejecutado contra RunPod, HF ni `age` reales: los tests usan sustitutos. El test con `age` real se omite si no está instalado.
+- El orquestador no se ha ejecutado contra RunPod. El pod de prueba (arriba) validó a mano el código, el bootstrap, el informe de entorno, `age` y la red; el resto (descarga del modelo, precache, entrenamiento) solo está probado con sustitutos. El test con `age` real se omite si no está instalado.
 - `remote.toml` lleva rutas tuyas (no secretos). Está en `.gitignore`.
