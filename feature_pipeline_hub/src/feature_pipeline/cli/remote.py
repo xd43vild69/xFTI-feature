@@ -12,7 +12,13 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from feature_pipeline.application.remote_init import ConsolePrompter, InitAborted, Prompter, run_init
+from feature_pipeline.application.remote_init import (
+    DEFAULTS_FILE,
+    ConsolePrompter,
+    InitAborted,
+    Prompter,
+    run_init,
+)
 from feature_pipeline.application.remote_preflight import ConfigLoadError, load_config, run_preflight
 from feature_pipeline.domain.preflight import PreflightReport
 from feature_pipeline.orchestrator.plan import build_plan, format_plan
@@ -45,6 +51,10 @@ def main(argv: Sequence[str] | None = None, prompter: Prompter | None = None) ->
     dr.add_argument("--offline", action="store_true", help="skip the read-only network checks")
     i = sub.add_parser("init", help="first-time setup: asks for what is missing and writes the config")
     i.add_argument("config", type=Path, nargs="?", default=Path("remote.toml"))
+    i.add_argument("--full", action="store_true", help="a real run (default is a smoke run that stops after the pre-cache)")
+    i.add_argument("--advanced", action="store_true", help="ask for everything: name, mode, image, price, hours, variables")
+    i.add_argument("--dataset", help="folder with images and captions (remembered for next time)")
+    i.add_argument("--output", help="folder for the LoRA (remembered for next time)")
     args = parser.parse_args(argv)
 
     if args.command == "init":
@@ -52,7 +62,8 @@ def main(argv: Sequence[str] | None = None, prompter: Prompter | None = None) ->
             print("error: init asks questions and needs an interactive terminal", file=sys.stderr)
             return 2
         try:
-            config = run_init(prompter or ConsolePrompter(), args.config)
+            config = run_init(prompter or ConsolePrompter(), args.config, defaults_path=DEFAULTS_FILE,
+                              advanced=args.advanced, full=args.full, dataset=args.dataset, output=args.output)
         except (InitAborted, KeyboardInterrupt, EOFError) as e:
             print(f"stopped: {e}" if str(e) else "stopped", file=sys.stderr)
             return 1

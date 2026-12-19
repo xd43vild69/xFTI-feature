@@ -9,7 +9,7 @@ Cada afirmación dice si está **medida**, **verificada en código** o es **supu
 |---|---|---|
 | Config | `domain/remote_config.py` | `RemoteRunConfig` estricto, sin secretos (solo nombres de variables de entorno y rutas) |
 | Preflight | `application/remote_preflight.py`, `infrastructure/remote_checks.py` | Niveles config → local → red (solo lectura); se detiene en el primer fallo |
-| CLI | `cli/remote.py` | `init` (asistente), `validate [--offline]` y `dry-run` (valida y muestra qué se subiría y el coste máximo) |
+| CLI | `cli/remote.py` | `init` (asistente rápido: solo pregunta las carpetas la primera vez y las recuerda en `~/.xfti/defaults.toml`; `--advanced` pregunta todo, `--full` para un run real, `--dataset`/`--output` para cambiar carpetas), `validate [--offline]` y `dry-run` (valida y muestra qué se subiría y el coste máximo) |
 | Empaquetado | `infrastructure/remote_package.py` | Lista blanca (imágenes + captions), manifiesto con SHA-256, cifrado `age` en streaming, clave efímera por run |
 | Salida | `infrastructure/remote_output.py` | El pod sella a tu clave **pública**; local verifica tamaño/hash antes de descifrar y no deja nada si falla |
 | Pod | `pod/entrypoint.py`, `pod/model_plan.py`, `pod/network_probe.py`, `pod/env_report.py` | Informa y juzga el entorno, descifra, sondea red, descarga por etapas, precache, train, sella y borra siempre |
@@ -36,6 +36,10 @@ Invariantes que los tests fijan: el pod se destruye por cualquier camino y "dest
 - **Vigilante como proceso aparte**: hoy es un hilo del propio `run`; si matas el orquestador entero, solo `sweep` limpia.
 - **`requirements.lock` con hashes**: se genera cuando se decida el torch (`uv pip compile … --generate-hashes`); `bootstrap.sh` lo usa si existe.
 - **Borrado del text encoder tras el precache** y **sellado selectivo de checkpoints** (opciones de disco/descarga, ver abajo).
+
+## Valores por defecto de `init`
+
+Sin `--advanced`: nombre `run-AAAAMMDD-HHMM` (único), modo `smoke` (con `stop_after = "precache"` y disco de 100 GB; con `--full`, 200 GB y entrenamiento completo), imagen `runpod/pytorch:3.1.0-cu1281-torch280-ubuntu2404`, **8 h** y tope de **$0,50/h** en smoke (**$1,50/h** en full, provisionales), variables `RUNPOD_API_KEY` y `HF_TOKEN`, clave `age` en `~/.age/key.txt` (se crea si falta) y la primera clave SSH que exista de `~/.ssh/id_ed25519`, `~/.ssh/id_runpod`. Las carpetas y claves usadas se guardan, como rutas y nunca secretos, en `~/.xfti/defaults.toml` (fuera del repositorio). Las constantes están al inicio de `application/remote_init.py`. Ojo: con 8 h y 2 intentos, el techo de coste es precio × 8 × 2; `dry-run` lo muestra.
 
 ## Modo smoke: parar tras el precache
 
