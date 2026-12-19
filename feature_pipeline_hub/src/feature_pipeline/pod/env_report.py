@@ -118,6 +118,18 @@ def available_ram_gb(meminfo: Path = Path("/proc/meminfo"), cgroup: Path = Path(
     return host if limit is None else min(host, limit)
 
 
+def _tree_gb(root: Path) -> float:
+    """Bytes already under `root` (models downloaded by an earlier run on this pod), in GB."""
+    total = 0
+    for base, _dirs, files in os.walk(root):  # does not follow symlinks into other trees
+        for name in files:
+            try:
+                total += (Path(base) / name).lstat().st_size
+            except OSError:
+                pass
+    return round(total / 1e9, 1)
+
+
 def gather_env(workdir: Path, shm: Path, python: str | None = None, run: Runner = subprocess.run) -> dict[str, Any]:
     info: dict[str, Any] = {"os_python": sys.version.split()[0]}
     interpreter = python or os.environ.get("XFTI_WORKER_PYTHON", sys.executable)
@@ -131,6 +143,7 @@ def gather_env(workdir: Path, shm: Path, python: str | None = None, run: Runner 
     info["ram_gb"] = available_ram_gb()
     info["ram_host_gb"] = _meminfo_gb()
     info["disk_free_gb"] = round(shutil.disk_usage(workdir).free / 1e9, 1)
+    info["model_present_gb"] = _tree_gb(workdir / "model")
     shm.mkdir(parents=True, exist_ok=True)
     info["shm_free_gb"] = round(shutil.disk_usage(shm).free / 1e9, 2)
     return info
@@ -181,8 +194,12 @@ def evaluate(info: dict[str, Any], *, archive_bytes: int, min_free_disk_gb: floa
     shm_free = float(info.get("shm_free_gb", 0)) * 1e9
     if shm_free < archive_bytes * SHM_MARGIN:
         out.append(Problem("fail", "shm", f"/dev/shm has {shm_free / 1e9:.2f} GB free; the dataset needs ~{archive_bytes * SHM_MARGIN / 1e9:.2f} GB"))
-    if min_free_disk_gb and float(info.get("disk_free_gb", 0)) < min_free_disk_gb:
-        out.append(Problem("fail", "disk", f"{info.get('disk_free_gb')} GB free, {min_free_disk_gb:g} GB needed"))
+    # Models an earlier run left on this pod are already paid for in disk: they need no space again.
+    free = float(info.get("disk_free_gb", 0))
+    present = float(info.get("model_present_gb", 0))
+    if min_free_disk_gb and free + present < min_free_disk_gb:
+        out.append(Problem("fail", "disk", f"{free:g} GB free (+{present:g} GB of models already here), "
+                                           f"{min_free_disk_gb:g} GB needed"))
     ram = info.get("ram_gb")
     if isinstance(ram, (int, float)) and min_ram_gb and ram < min_ram_gb:
         out.append(Problem("fail", "ram", f"{ram} GB of RAM and this run needs {min_ram_gb:g} GB to load the transformer; "

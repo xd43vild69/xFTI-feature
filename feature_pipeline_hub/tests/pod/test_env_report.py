@@ -127,3 +127,25 @@ def test_too_little_ram_stops_a_run_that_trains_before_the_download():
 def test_ram_is_only_a_warning_when_no_minimum_is_asked():
     assert _ids(evaluate({**GOOD, "ram_gb": 34.5}, archive_bytes=0), "warn") == {"ram"}
     assert not _ids(evaluate({**GOOD, "ram_gb": 64.0}, archive_bytes=0, min_ram_gb=48), "fail")
+
+
+def test_models_already_on_a_reused_pod_count_toward_the_disk_the_run_needs():
+    # 200 GB disk, 104 GB of models from an earlier run: 90 GB are free, but nothing more has to be downloaded.
+    reused = {**GOOD, "disk_free_gb": 90.0, "model_present_gb": 104.0}
+    assert evaluate(reused, archive_bytes=0, min_free_disk_gb=140) == []
+    # The same free space on a fresh pod, where everything still has to be downloaded, is a real shortage.
+    fresh = {**GOOD, "disk_free_gb": 90.0, "model_present_gb": 0.0}
+    problems = evaluate(fresh, archive_bytes=0, min_free_disk_gb=140)
+    assert _ids(problems, "fail") == {"disk"} and "already here" in problems[0].message
+
+
+def test_gather_reports_how_much_model_is_already_downloaded(tmp_path):
+    silent = lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "")  # noqa: E731
+    work = tmp_path / "work"
+    (work / "model" / "sub").mkdir(parents=True)
+    (work / "model" / "sub" / "w.bin").write_bytes(b"x" * 3_000_000)
+    assert gather_env(work, tmp_path / "shm", python="py", run=silent)["model_present_gb"] == 0.0  # 3 MB
+    (work / "model" / "big.bin").write_bytes(b"x" * 200_000_000)
+    assert gather_env(work, tmp_path / "shm", python="py", run=silent)["model_present_gb"] == 0.2
+    (tmp_path / "fresh").mkdir()  # a fresh pod: the work folder exists, there is no model folder yet
+    assert gather_env(tmp_path / "fresh", tmp_path / "shm2", python="py", run=silent)["model_present_gb"] == 0.0
