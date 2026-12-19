@@ -150,6 +150,15 @@ def _run_on_manual_pod(
 def _show_event(event: dict[str, object]) -> None:
     """Names and numbers only: the pod never reports a filename or a caption."""
     name = event.get("event")
+    if name == "env":
+        # What a new kind of GPU needs checked first: its architecture, memory and the NF4 kernel.
+        keys = ("gpu", "capability", "vram_gb", "torch", "bnb_nf4", "ram_gb", "disk_free_gb")
+        print("  pod: env " + " ".join(f"{k}={event[k]}" for k in keys if k in event))
+        problems = event.get("problems")
+        for problem in problems if isinstance(problems, list) else []:
+            if isinstance(problem, dict):
+                print(f"  pod:   [{problem.get('level')}] {problem.get('message')}")
+        return
     if name not in ("phase", "dataset", "probe", "stopped", "failed", "done", "seal_failed", "sealed"):
         return
     keys = ("name", "files", "mbps", "after", "phase", "reason", "exit_code")

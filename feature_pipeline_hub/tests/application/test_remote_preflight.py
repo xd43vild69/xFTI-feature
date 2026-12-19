@@ -257,3 +257,14 @@ def test_run_stops_when_the_checks_fail_and_never_asks_to_connect(tmp_path, monk
     code, asked = _run_cli(tmp_path, ["--pod", "203.0.113.7:40022"], confirm=True, env={},
                            monkeypatch=monkeypatch)
     assert code == 1 and asked == [] and "HF_TOKEN" in capsys.readouterr().out
+
+
+def test_the_pods_environment_report_is_shown_with_its_gpu_and_problems(capsys):
+    from feature_pipeline.cli.remote import _show_event
+
+    _show_event({"event": "env", "gpu": "NVIDIA GeForce RTX 5090", "capability": "120", "vram_gb": 31.4,
+                 "bnb_nf4": "ok", "ram_gb": 94.0, "secret_looking": "hf_NOTSHOWN",
+                 "problems": [{"level": "warn", "id": "x", "message": "something to know"}]})
+    out = capsys.readouterr().out
+    assert "gpu=NVIDIA GeForce RTX 5090" in out and "capability=120" in out and "bnb_nf4=ok" in out
+    assert "[warn] something to know" in out and "NOTSHOWN" not in out  # only the listed keys
