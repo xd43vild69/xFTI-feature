@@ -161,9 +161,9 @@ def test_an_unexpected_crash_still_wipes_everything(tmp_path):
     def boom(*a):
         raise RuntimeError("worker launcher broke")
 
-    with pytest.raises(RuntimeError):
-        run_job(env, paths, Path("/w"), downloader=Recorder().download, runner=boom,
-                encryptor=plain_encrypt, decryptor=plain_decrypt)
+    code = run_job(env, paths, Path("/w"), downloader=Recorder().download, runner=boom,
+                   encryptor=plain_encrypt, decryptor=plain_decrypt)
+    assert code == 1
     assert not paths.identity.exists() and not paths.dataset.exists()
 
 
@@ -318,3 +318,28 @@ def test_the_identity_is_wiped_even_when_sealing_blows_up_unexpectedly(tmp_path)
         run_job(env, paths, Path("/opt/workers"), downloader=rec.download, runner=rec.run,
                 encryptor=exploding_encryptor, decryptor=plain_decrypt)
     assert not paths.identity.exists() and not paths.dataset.exists() and not paths.cache.exists()
+
+
+class _Boom(Recorder):
+    """A download that dies with something that is not an OSError, as a network library may."""
+
+    def download(self, item, dest, token):
+        raise RuntimeError(f"connection failed for token {token} and key AGE-SECRET-KEY-1TOPSECRETIDENTITY")
+
+
+def test_an_unexpected_download_error_is_reported_and_its_traceback_comes_back_sealed(tmp_path, capsys):
+    env, paths = _setup(tmp_path)
+    assert _go(env, paths, _Boom()) == 1
+    stdout = capsys.readouterr().out
+    events = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
+    failed = next(e for e in events if e["event"] == "failed")
+    assert failed["reason"] == "RuntimeError" and failed["phase"] == "download-precache"
+    assert any(e["event"] == "sealed" for e in events) and not any(e["event"] == "seal_failed" for e in events)
+
+    report = SealedOutput.from_json((paths.sealed / "report.json").read_text())
+    got = receive_output(paths.sealed / "result.age", report, tmp_path / "id", tmp_path / "local", decryptor=plain_decrypt)
+    assert "entrypoint.log" in got.files
+    log = (got.directory / "entrypoint.log").read_text()
+    assert "RuntimeError" in log and "connection failed" in log
+    assert TOKEN not in log and "AGE-SECRET-KEY" not in log and "<redacted>" in log
+    assert TOKEN not in stdout and "AGE-SECRET-KEY" not in stdout

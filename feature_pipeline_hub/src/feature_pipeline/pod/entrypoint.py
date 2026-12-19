@@ -301,8 +301,9 @@ def run_job(
     except _PhaseFailed as e:
         _emit("failed", phase=e.phase, exit_code=e.result.exit_code, timed_out=e.result.timed_out)
         code = EXIT_DEADLINE if e.result.timed_out else EXIT_FAILED
-    except (PackageError, ProbeError, OSError) as e:
+    except Exception as e:  # noqa: BLE001 - anything else must still leave a record and seal it
         _emit("failed", phase=outcome["phase"], reason=type(e).__name__)
+        _record_failure(paths, env, e)
         code = EXIT_FAILED
     finally:
         sealed = None
@@ -315,6 +316,32 @@ def run_job(
         _write_status(paths, outcome)
         _emit("done", exit_code=code, sealed=bool(sealed))
     return code
+
+
+def _redact(text: str, env: Envelope) -> str:
+    """The traceback goes into the sealed result, so nothing the pod was handed may be in it."""
+    secrets = [env.hf_token, *(line.strip() for line in env.identity.splitlines() if line.strip() and not line.startswith("#"))]
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, "<redacted>")
+    return text
+
+
+def _record_failure(paths: PodPaths, env: Envelope, exc: BaseException) -> None:
+    """Why the run failed, in a file the seal picks up: sealed to the user's key like the rest.
+
+    Without it an unexpected error left only an empty folder, and sealing failed with "nothing to
+    seal", which hid the real cause.
+    """
+    import traceback
+
+    try:
+        paths.out.mkdir(parents=True, exist_ok=True)
+        text = "".join(traceback.format_exception(exc))
+        with (paths.out / "entrypoint.log").open("a", encoding="utf-8") as f:
+            f.write(f"phase failed: {type(exc).__name__}\n{_redact(text, env)}\n")
+    except OSError:
+        pass  # the failure is already reported by its event; a full disk must not hide it
 
 
 class _PhaseFailed(Exception):
