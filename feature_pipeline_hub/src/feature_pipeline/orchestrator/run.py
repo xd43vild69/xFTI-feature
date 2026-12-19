@@ -1,0 +1,293 @@
+"""The whole run, as a sequence that always ends with the pod destroyed and recorded.
+
+preflight (done by the caller) -> package -> [pod -> upload -> bootstrap -> entrypoint ->
+download -> verify] x attempts -> destroy and confirm -> audit.
+
+The invariants this file exists to keep:
+  * a pod is destroyed on every path out (success, failure, exception), and "destroyed" means
+    the provider says it is gone, not that a call returned;
+  * the one exception is a result that could not be downloaded and the user declined the
+    destruction: then the pod is kept, loudly, because it holds the only copy;
+  * a LoRA counts as a result only after `receive_output` verified and opened it;
+  * secrets exist in this module only as the envelope string handed to `session.run`.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import tempfile
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+
+from feature_pipeline.domain.remote_config import RemoteRunConfig
+from feature_pipeline.infrastructure.remote_code_bundle import Bundle, build_bundle
+from feature_pipeline.infrastructure.remote_output import ReceivedOutput, SealedOutput, receive_output
+from feature_pipeline.infrastructure.remote_package import (
+    Decryptor,
+    EphemeralKey,
+    Encryptor,
+    PackageError,
+    age_decrypt,
+    age_encrypt,
+    generate_ephemeral_key,
+    package_dataset,
+)
+from feature_pipeline.orchestrator import job as jobmod
+from feature_pipeline.orchestrator.audit import AuditRecord, append_record
+from feature_pipeline.orchestrator.destroy import destroy_and_confirm
+from feature_pipeline.orchestrator.interfaces import Events, Pod, RemoteSession, RunpodClient, SessionFactory
+from feature_pipeline.orchestrator.watchdog import Watchdog
+
+# Entrypoint exit codes (see pod/entrypoint.py).
+EXIT_OK, EXIT_FAILED, EXIT_BAD_INPUT, EXIT_DEADLINE, EXIT_SLOW_NETWORK, EXIT_BAD_ENV = 0, 1, 2, 3, 4, 5
+RETRYABLE = {EXIT_SLOW_NETWORK: "slow_network", EXIT_BAD_ENV: "bad_environment"}
+NOT_READY = "pod_not_ready"  # also retried: the next pod may land on a healthier host
+
+
+class OrchestrationError(Exception):
+    """Something the run cannot continue from; the message never contains a secret."""
+
+
+class PodNotReady(OrchestrationError):
+    pass
+
+
+@dataclass
+class Deps:
+    client: RunpodClient
+    sessions: SessionFactory
+    env: Mapping[str, str]
+    encryptor: Encryptor = age_encrypt
+    decryptor: Decryptor = age_decrypt
+    keygen: Callable[[], EphemeralKey] = generate_ephemeral_key
+    bundle_builder: Callable[[Path], Bundle] = build_bundle
+    # Asked when a result cannot be downloaded: may the pod be destroyed anyway? The default
+    # keeps the pod, because destroying the only copy is the one irreversible mistake here.
+    confirm: Callable[[str], bool] = lambda _prompt: False
+    now: Callable[[], datetime] = lambda: datetime.now(UTC)
+    clock: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], None] = time.sleep
+    ready_timeout_seconds: float = 900.0
+    poll_seconds: float = 5.0
+    download_attempts: int = 3
+    watchdog_poll_seconds: float = 5.0
+    on_event: Callable[[dict[str, object]], None] = lambda _e: None
+
+
+@dataclass
+class RunResult:
+    outcome: str
+    received: ReceivedOutput | None = None
+    pod_ids: list[str] = field(default_factory=list)
+    destruction_confirmed: bool = False
+    kept_pod: str | None = None
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return self.outcome == "completed" and self.received is not None
+
+
+@dataclass
+class _Attempt:
+    outcome: str  # "completed" | "failed" | "deadline" | retryable name | "error"
+    events: Events
+    received: ReceivedOutput | None = None
+    keep_pod: bool = False
+    notes: list[str] = field(default_factory=list)
+
+
+def _wait_ready(client: RunpodClient, pod: Pod, d: Deps) -> Pod:
+    start = d.clock()
+    while d.clock() - start < d.ready_timeout_seconds:
+        current = client.get_pod(pod.id)
+        if current is not None and current.status == "running" and current.host:
+            return current
+        d.sleep(d.poll_seconds)
+    raise PodNotReady("the pod did not become ready in time")
+
+
+def _remote(session: RemoteSession, command: str, what: str, *, stdin_text: str | None = None,
+            on_line: Callable[[str], None] | None = None) -> int:
+    code = session.run(command, stdin_text=stdin_text, on_line=on_line)
+    if code != 0 and stdin_text is None:
+        raise OrchestrationError(f"{what} failed (exit {code})")
+    return code
+
+
+def _stage_and_run(session: RemoteSession, config: RemoteRunConfig, bundle: Bundle, archive: Path,
+                   envelope: str, events: Events, d: Deps) -> int:
+    _remote(session, jobmod.prepare_command(), "preparing the pod")
+    session.upload(bundle.path, jobmod.REMOTE_BUNDLE)
+
+    seen: list[str] = []
+    _remote(session, jobmod.hash_command(), "hashing the code bundle", on_line=seen.append)
+    if not any(line.split()[:1] == [bundle.sha256] for line in seen):
+        raise OrchestrationError("the code bundle on the pod does not match what was sent")
+    _remote(session, jobmod.extract_command(), "extracting the code bundle")
+
+    session.upload(archive, jobmod.REMOTE_ARCHIVE)
+    _remote(session, jobmod.bootstrap_command(config), "bootstrap")
+
+    def on_line(line: str) -> None:
+        line = line.strip()
+        if not line.startswith("{"):
+            return
+        try:
+            event = json.loads(line)
+        except ValueError:
+            return
+        if isinstance(event, dict):
+            events.lines.append(event)
+            d.on_event(event)
+
+    return session.run(jobmod.entrypoint_command(), stdin_text=envelope, on_line=on_line)
+
+
+def _download_result(session: RemoteSession, events: Events, identity: Path, dest: Path,
+                     config: RemoteRunConfig, d: Deps, workdir: Path) -> tuple[ReceivedOutput | None, list[str]]:
+    sealed_event = events.find("sealed")
+    if sealed_event is None:
+        return None, ["the pod sealed no result"]
+    report = SealedOutput.from_json(json.dumps(sealed_event["report"]))
+    local = workdir / "result.age"
+    last = ""
+    for i in range(d.download_attempts):
+        try:
+            session.download(jobmod.REMOTE_SEALED, local)
+            received = receive_output(local, report, identity, dest, decryptor=d.decryptor)
+            return received, []
+        except (PackageError, OSError) as e:
+            last = f"{type(e).__name__}: {e}"
+            if i < d.download_attempts - 1:
+                d.sleep(d.poll_seconds)
+    return None, [f"could not download and verify the result after {d.download_attempts} attempts ({last})"]
+
+
+def execute_run(config: RemoteRunConfig, d: Deps) -> RunResult:
+    started = d.now()
+    clock_start = d.clock()
+    token = d.env.get(config.huggingface.token_env, "").strip()
+    if not token:
+        raise OrchestrationError(f"{config.huggingface.token_env} is not set")
+
+    result = RunResult(outcome="failed")
+    cost = 0.0
+    gpu = ""
+    mbps: float | None = None
+    workdir = Path(tempfile.mkdtemp(prefix="xfti-run-"))
+    workdir.chmod(0o700)
+    try:
+        key = d.keygen()
+        archive = workdir / "dataset.age"
+        package = package_dataset(Path(config.dataset.path).expanduser(), config.dataset.exclude,
+                                  key.recipient, archive, encryptor=d.encryptor)
+        bundle = d.bundle_builder(workdir / "xfti.tar")
+        identity_file = Path(config.crypto.age_identity).expanduser()
+        dest = Path(config.output.dir).expanduser() / config.run.name
+        envelope = json.dumps({"identity": key.identity, "hf_token": token,
+                               "job": jobmod.build_job(config, package.manifest_digest)})
+
+        for attempt in range(1, config.runpod.max_attempts + 1):
+            attempt_result, pod, pod_cost = _one_attempt(config, d, attempt, bundle, archive,
+                                                         envelope, identity_file, dest, workdir)
+            cost += pod_cost
+            if pod is not None:
+                result.pod_ids.append(pod.id)
+                gpu = pod.gpu or gpu
+            probe = attempt_result.events.find("probe")
+            if probe and isinstance(probe.get("mbps"), (int, float)):
+                mbps = float(probe["mbps"])  # type: ignore[arg-type]
+            result.notes += attempt_result.notes
+            result.outcome, result.received = attempt_result.outcome, attempt_result.received
+            if attempt_result.keep_pod and pod is not None:
+                result.kept_pod = pod.id
+            if attempt_result.outcome not in (*RETRYABLE.values(), NOT_READY):
+                break
+        else:
+            result.notes.append(f"gave up after {config.runpod.max_attempts} attempt(s)")
+    except PackageError as e:
+        result.outcome, result.notes = "failed", [f"packaging failed: {e}"]
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+        # Every attempt destroys its own pod; ask the provider once more at the end.
+        result.destruction_confirmed = result.kept_pod is None and not _survivors(d.client, result.pod_ids)
+        record = AuditRecord(
+            run_name=config.run.name, started_at=started.isoformat(), outcome=result.outcome,
+            attempts=len(result.pod_ids), pod_ids=result.pod_ids, gpu=gpu,
+            duration_seconds=round(d.clock() - clock_start, 1), cost_estimate_usd=round(cost, 2),
+            download_mbps=mbps, lora_files=dict(result.received.files) if result.received else {},
+            manifest_digest=result.received.manifest_digest if result.received else "",
+            pod_destroyed=result.kept_pod is None, destruction_confirmed=result.destruction_confirmed,
+            notes=result.notes,
+        )
+        append_record(Path(config.safety.audit_log), record)
+    return result
+
+
+def _survivors(client: RunpodClient, pod_ids: list[str]) -> list[str]:
+    alive = []
+    for pid in pod_ids:
+        try:
+            if client.get_pod(pid) is not None:
+                alive.append(pid)
+        except Exception:  # noqa: BLE001 - cannot tell: treat as alive
+            alive.append(pid)
+    return alive
+
+
+def _one_attempt(config: RemoteRunConfig, d: Deps, attempt: int, bundle: Bundle, archive: Path,
+                 envelope: str, identity: Path, dest: Path, workdir: Path) -> tuple[_Attempt, Pod | None, float]:
+    events = Events()
+    pod: Pod | None = None
+    watchdog: Watchdog | None = None
+    session: RemoteSession | None = None
+    started = d.clock()
+    out = _Attempt("error", events)
+    try:
+        pod = d.client.create_pod(jobmod.pod_spec(config, attempt))
+        watchdog = Watchdog(d.client, pod.id,
+                            config.runpod.max_runtime_hours * 3600 + jobmod.WATCHDOG_MARGIN_SECONDS,
+                            poll_seconds=d.watchdog_poll_seconds).start()
+        pod = _wait_ready(d.client, pod, d)
+        session = d.sessions.open(pod)
+        code = _stage_and_run(session, config, bundle, archive, envelope, events, d)
+
+        if code in RETRYABLE:
+            out = _Attempt(RETRYABLE[code], events, notes=[f"attempt {attempt}: {RETRYABLE[code]}"])
+        elif code in (EXIT_OK, EXIT_FAILED, EXIT_DEADLINE):
+            received, problems = _download_result(session, events, identity, dest, config, d, workdir)
+            name = {EXIT_OK: "completed", EXIT_FAILED: "failed", EXIT_DEADLINE: "deadline"}[code]
+            if received is None and code == EXIT_OK:
+                name = "failed"
+            out = _Attempt(name, events, received, notes=problems)
+            if received is None and events.find("sealed") is not None:
+                prompt = (f"The result of {config.run.name} could not be downloaded or verified. "
+                          "Destroying the pod now would lose it. Destroy anyway?")
+                if config.safety.confirm_before_destroy_on_download_error and not d.confirm(prompt):
+                    out.keep_pod = True
+                    out.outcome = "pod_kept"
+                    out.notes.append(f"pod {pod.id} was KEPT with the only copy; destroy it with `sweep` when done")
+        else:
+            out = _Attempt("failed", events, notes=[f"entrypoint exited with {code}"])
+    except PodNotReady as e:
+        out = _Attempt(NOT_READY, events, notes=[f"attempt {attempt}: {e}"])
+    except (OrchestrationError, OSError, PackageError) as e:
+        out = _Attempt("error", events, notes=[f"attempt {attempt}: {type(e).__name__}: {e}"])
+    finally:
+        if session is not None:
+            try:
+                session.close()
+            except OSError:
+                pass
+        if watchdog is not None:
+            watchdog.cancel()
+        if pod is not None and not out.keep_pod:
+            if not destroy_and_confirm(d.client, pod.id, sleep=d.sleep):
+                out.notes.append(f"pod {pod.id} COULD NOT BE CONFIRMED DESTROYED; run `sweep` now")
+    hours = (d.clock() - started) / 3600
+    return out, pod, hours * (pod.cost_per_hour if pod else 0.0)

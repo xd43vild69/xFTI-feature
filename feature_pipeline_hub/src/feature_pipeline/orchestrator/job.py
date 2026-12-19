@@ -1,0 +1,107 @@
+"""Turn a RemoteRunConfig into what the pod needs: its spec, its job and its commands.
+
+Pure functions. Nothing returned here holds a secret; the HF token and the run's age
+identity are added by `run.py` at the last moment and travel only on stdin.
+"""
+
+from __future__ import annotations
+
+import shlex
+from typing import Any
+
+from feature_pipeline.application.training_service import LTX23TrainingConfig
+from feature_pipeline.domain.remote_config import RemoteRunConfig
+from feature_pipeline.domain.worker_contracts import LTX23PrecacheSettings, LTX23TrainSettings
+from feature_pipeline.orchestrator.interfaces import NAME_PREFIX, PodSpec
+
+# Paths on the pod (the entrypoint owns the rest: /workspace/{model,cache,out,sealed}, /dev/shm).
+REMOTE_BUNDLE = "/tmp/xfti.tar"
+REMOTE_CODE_PARENT = "/opt"  # the bundle's top folder is "xfti"
+REMOTE_CODE = "/opt/xfti"
+REMOTE_ARCHIVE_DIR = "/workspace/in"
+REMOTE_ARCHIVE = f"{REMOTE_ARCHIVE_DIR}/dataset.age"
+REMOTE_VENV = "/workspace/venv"
+REMOTE_SEALED = "/workspace/sealed/result.age"
+MIN_FREE_DISK_FRACTION = 0.7
+WATCHDOG_MARGIN_SECONDS = 300  # past the pod's own limit: the local timer is the last resort
+
+_PATH_KEYS = ("model_id", "dataset_path", "cache_dir", "output_dir")
+
+
+class JobError(Exception):
+    pass
+
+
+def pod_spec(config: RemoteRunConfig, attempt: int) -> PodSpec:
+    r = config.runpod
+    return PodSpec(
+        name=f"{NAME_PREFIX}{config.run.name}-{attempt}",
+        image=r.image, gpu=r.gpu, container_disk_gb=r.container_disk_gb,
+        max_price_per_hour=r.max_price_per_hour, cloud=r.cloud,
+    )
+
+
+def build_job(config: RemoteRunConfig, dataset_digest: str) -> dict[str, Any]:
+    if len(config.huggingface.repos) != 2:
+        raise JobError("[huggingface] repos must list exactly two repos: the base model, then the NF4 weights")
+    base, nf4 = config.huggingface.repos
+    training = LTX23TrainingConfig.model_validate(config.training)
+
+    precache = LTX23PrecacheSettings(
+        model_id="", dataset_path="", cache_dir="",
+        target_area=training.target_area, frame_rate=training.frame_rate,
+    ).model_dump()
+    train = LTX23TrainSettings(
+        model_id="", dataset_path="", cache_dir="", output_dir="", project_name=config.run.name,
+        **training.model_dump(exclude={"checkpoint_name", "target_area"}),
+    ).model_dump()
+    for settings in (precache, train):  # the pod fills in its own paths
+        for key in _PATH_KEYS:
+            settings.pop(key, None)
+
+    return {
+        "run_name": config.run.name,
+        "recipient": config.crypto.age_recipient,
+        "dataset_digest": dataset_digest,
+        "max_runtime_hours": config.runpod.max_runtime_hours,
+        "hf_repos": {"base": base, "nf4": nf4},
+        "precache": precache,
+        "train": train,
+        "check_env": True,
+        # The disk we pay for should be mostly free on arrival; a pod that is not is a bad host.
+        "min_free_disk_gb": round(config.runpod.container_disk_gb * MIN_FREE_DISK_FRACTION, 1),
+        "min_download_mbps": config.runpod.min_download_mbps,
+        "max_download_fraction": config.runpod.max_download_fraction,
+    }
+
+
+def prepare_command() -> str:
+    return f"mkdir -p {REMOTE_ARCHIVE_DIR} {REMOTE_CODE_PARENT} && rm -rf {REMOTE_CODE}"
+
+
+def hash_command() -> str:
+    return f"sha256sum {REMOTE_BUNDLE}"
+
+
+def extract_command() -> str:
+    return f"tar -xf {REMOTE_BUNDLE} -C {REMOTE_CODE_PARENT}"
+
+
+def bootstrap_command(config: RemoteRunConfig) -> str:
+    env = {
+        "XFTI_VENV": REMOTE_VENV,
+        "XFTI_TORCH_SPEC": config.runpod.torch_spec,
+        "XFTI_TORCH_INDEX": config.runpod.torch_index,
+    }
+    assignments = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items() if v)
+    return f"{assignments} bash {REMOTE_CODE}/pod_runtime/bootstrap.sh"
+
+
+def entrypoint_command() -> str:
+    env = {
+        "XFTI_WORKER_PYTHON": f"{REMOTE_VENV}/bin/python",
+        "PYTHONPATH": f"{REMOTE_CODE}/src",
+        "XFTI_WORKERS_DIR": f"{REMOTE_CODE}/workers",
+    }
+    assignments = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
+    return f"{assignments} python3 -m feature_pipeline.pod.entrypoint"

@@ -22,9 +22,18 @@ uv run python -m feature_pipeline.cli.remote init remote.toml
 uv run python -m feature_pipeline.cli.remote validate remote.toml
 ```
 
+## Orquestador local: esquema base hecho, adaptadores reales NO
+
+`feature_pipeline/orchestrator/` está escrito contra dos interfaces (`RunpodClient`, `RemoteSession` en `interfaces.py`) y probado con un pod simulado que ejecuta el **entrypoint real** en proceso (`tests/orchestrator/`). Tiene: `run.py` (empaquetar → pod → subir → bootstrap → entrypoint → descargar → verificar → destruir y confirmar, con reintentos ante salida 4/5 o pod que no arranca), `sweep.py`, `watchdog.py` (hilo local que destruye al plazo), `destroy.py`, `audit.py` (registro cerrado, 0600), `job.py`, `plan.py` y el comando `dry-run`.
+
+Invariantes que los tests fijan: el pod se destruye por cualquier camino y "destruido" significa que el proveedor dice que ya no existe; si no se puede descargar el resultado, el pod se **conserva** salvo que aceptes perderlo; un LoRA solo cuenta tras `receive_output`; los secretos solo viajan por stdin.
+
+`adapters.py` (`RestRunpodClient`, `OpenSshSessionFactory`) lanza `NotImplementedError` a propósito: hay que escribirlos contra RunPod y SSH reales. Por eso los comandos `run` y `sweep` de la CLI aún no existen.
+
 ## Todavía NO existe
 
-- **Orquestador local**: crear el pod por API, subir el código y el dataset por SSH, enviar el envelope por stdin, descargar, llamar a `receive_output`, destruir el pod y confirmar por API. Los comandos `run` y `sweep` no están.
+- **Adaptadores reales** de RunPod (endpoints, autenticación, etiquetas, cómo informa host/puerto SSH) y de SSH (fijar la huella del host; RunPod no da una contra la que comparar). Con ellos, los comandos `run` y `sweep`.
+- **Vigilante como proceso aparte**: hoy es un hilo del propio `run`; si matas el orquestador entero, solo `sweep` limpia.
 - **`requirements.lock` con hashes**: se genera cuando se decida el torch (`uv pip compile … --generate-hashes`); `bootstrap.sh` lo usa si existe.
 - **Borrado del text encoder tras el precache** y **sellado selectivo de checkpoints** (opciones de disco/descarga, ver abajo).
 

@@ -89,6 +89,12 @@ class RunpodSection(_Strict):
     # download exceeds the fraction of the time limit) the pod is destroyed and nothing trains.
     min_download_mbps: float = Field(default=200.0, ge=0)
     max_download_fraction: float = Field(default=0.4, gt=0, le=1)
+    # How many pods to try when one is rejected (slow network or unusable environment).
+    max_attempts: int = Field(default=2, ge=1, le=5)
+    # What bootstrap.sh installs for torch. Empty keeps the base image's torch; the test
+    # ladder decides these, e.g. "torch==2.14.1 torchvision==0.29.1" and a cu128 index.
+    torch_spec: str = ""
+    torch_index: str = ""
 
     @field_validator("image")
     @classmethod
