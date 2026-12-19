@@ -183,7 +183,14 @@ def main() -> None:
     avg_step_sec = 0.0
     window_losses_gpu: list[torch.Tensor] = []
 
+    # The peak counter has run since the process started, so loading the model sets a floor that
+    # a lighter training step never rises above: at 512 and again at 1024 the CSV read the same
+    # 12.31 GB, which says nothing about training. Report the load's peak once, then start the
+    # counter over so `vram_peak_gb` in train_log.csv and phase_log.csv measures the loop.
+    load_peak_gb = torch.cuda.max_memory_allocated() / (1024**3)
+    torch.cuda.reset_peak_memory_stats()
     print()
+    print(f"VRAM: pico durante la carga {load_peak_gb:.2f} GB; el contador se reinicia para medir el entrenamiento.")
     print(f"ARRANCANDO ENTRENAMIENTO LTX 2.3 ({len(dataset)} entradas cacheadas)...")
 
     patch_size = int(getattr(transformer.config, "patch_size", 1))
