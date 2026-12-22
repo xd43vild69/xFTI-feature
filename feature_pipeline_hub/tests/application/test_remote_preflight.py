@@ -6,6 +6,7 @@ import pytest
 from feature_pipeline.application.remote_preflight import ConfigLoadError, load_config, run_preflight
 from feature_pipeline.cli.remote import format_report, main
 from feature_pipeline.infrastructure.remote_checks import HttpResponse
+from tests.fake_images import png_bytes
 
 RECIPIENT = "age1" + "q" * 58
 
@@ -13,7 +14,7 @@ RECIPIENT = "age1" + "q" * 58
 def _write(tmp_path: Path, training: str = "low_vram_12gb = false\nactivation_offload = false\ntotal_steps = 50") -> Path:
     data = tmp_path / "data"
     data.mkdir()
-    (data / "a.png").write_bytes(b"x")
+    (data / "a.png").write_bytes(png_bytes())
     (data / "a.txt").write_text("caption")
     out = tmp_path / "out"
     out.mkdir()

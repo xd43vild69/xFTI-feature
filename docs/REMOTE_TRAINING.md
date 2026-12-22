@@ -30,11 +30,30 @@ Invariantes que los tests fijan: el pod se destruye por cualquier camino y "dest
 
 `adapters.py` (`RestRunpodClient`, `OpenSshSessionFactory`) lanza `NotImplementedError` a propósito: hay que escribirlos contra RunPod y SSH reales. Por eso los comandos `run` y `sweep` de la CLI aún no existen.
 
+## Krea 2 en remoto (`[run] model = "krea2"`)
+
+El mismo pipeline sirve a los dos trainers; `[run] model` (`ltx23` por defecto, así los `remote.toml` anteriores siguen siendo LTX) elige cuál. Lo que cambia con `krea2`:
+
+- **Config:** `[training]` se valida con `TrainingConfig` (la de Krea 2 en la UI), no con `LTX23TrainingConfig`. `validate` **falla con claves que el modelo no usa**: las dos clases ignoran claves desconocidas, así que una clave de LTX pegada en un run de Krea 2 (o una errata) se perdería sin aviso y se entrenaría con el valor por defecto. El flag de 12 GB que se exige apagado es `activation_offload`.
+- **Repos:** uno solo, `AcademiaSD/Krea-2-NF4-for-LoRA-Training` (~17 GB, no gated). `[huggingface] repos` vacío toma el del modelo; una lista con un número de repos que no es el del modelo se rechaza.
+- **Descargas:** pre-caché = todo menos `weights/` (el transformer NF4, 7,1 GB) y `LoRAs/`; entrenamiento = `weights/`. Unos 17 GB frente a los ~107 GB de LTX.
+- **Workers:** `precache_worker.py` y `train_worker.py` con el paquete `workers/krea2/`, que ahora viajan en el bundle.
+- **Pesos de curación:** el trainer de Krea 2 lee `curation_report.json` (y `curation_overrides.json`) de la carpeta del dataset al entrenar. Viajan **reescritos** a los nombres opacos y solo con los campos que el trainer lee (scores, pesos, umbral, baselines); se descartan las imágenes que no viajan. En el pod, tras el pre-caché se borran las imágenes y captions pero se quedan esos dos archivos, que no tienen píxeles.
+- **Plantilla:** `remote init --model krea2` escribe 1280² (el máximo que produce el pre-caché, `max_side` 1280), rank/alpha 64 en `attn+ff`, LR 1e-4 coseno, `adamw8bit_paged`, checkpointing activado y sin offload; 2000 pasos en `--full`. **Sin probar en un pod.**
+- **Sin probar:** que el trainer de Krea 2 (`torch.compile` por bloque, checkpointing), validado con torch 2.14, funcione con el torch 2.8 de la imagen; cuánta RAM usa el pre-caché (`min_ram_gb` sigue en 48, pensado para LTX); VRAM y velocidad a 1280² en la 5090. Lo primero, un smoke `--model krea2`.
+
+## Qué ve el pod y qué queda en él
+
+- **Nombres opacos y sin metadatos.** `package_dataset` renombra cada par imagen+caption a `00001.jpg` + `00001.txt` (una subcarpeta pasa a ser `d001/`, así el trainer ve la misma estructura) y quita los metadatos de cada imagen **sin recodificarla**: EXIF (GPS, fecha, número de serie, miniatura), XMP, IPTC, comentarios, mapas de profundidad MPF y cualquier dato pegado tras el final del archivo. Cada formato pasa por una lista blanca de lo que necesita el decodificador. El perfil ICC se conserva. Los workers LTX nunca aplican la orientación EXIF, así que perderla no cambia lo que entrenan. Una imagen que no se puede analizar se **rechaza** en vez de enviarse tal cual. La tabla para volver a los nombres originales se queda en local: `<output.dir>/<run>.names.json` (0600). Ojo: el contenido de los captions viaja tal cual, así que el trigger word no debe ser el nombre real.
+- **Cuánto tiempo están las imágenes en el pod.** La clave del run se borra en cuanto el dataset (y el estado de reanudación) está descifrado, junto con los archivos `.age` que solo ella abre (evento `key_wiped`). Las imágenes descifradas se borran en cuanto termina el precache (`dataset_wiped`): el trainer solo lee la caché (`LTX23Dataset.from_cache`). Así, durante la descarga del transformer y el entrenamiento solo queda la caché, que **sigue siendo el dataset**: los latents se decodifican de vuelta a las imágenes con el VAE, y los embeddings salen de los captions. Se necesita hasta el final.
+- **Borrado en el pod, dos pasadas.** Al terminar, el entrypoint borra lo que quede de la clave, del dataset descifrado y de la caché. Si el sellado sale bien, borra también `out/` (el LoRA en claro, los checkpoints y los logs), `runs/` e `in/`. Si sale mal, `out/` se conserva porque es la única copia, se emite `plaintext_kept` y el run lo avisa. Después, una vez descargado el resultado, el orquestador lanza `job.cleanup_command` contra `/workspace/{in,out,runs,cache,status.json}`, `/dev/shm/xfti`, el bundle y `sealed/`. `sealed/` solo se conserva si algo sellado no llegó a descargarse. El modelo y el venv se quedan: son descargas públicas y un pod reutilizado no vuelve a bajar 100 GB. La segunda pasada es la que importa en un pod **manual**, que nadie destruye, y porque `/workspace` en RunPod es el disco de volumen, que sobrevive a un *Stop*.
+- **Dependencias verificadas.** `pod_runtime/requirements.lock` fija todo salvo torch, con hashes (Linux x86_64, CPython 3.12). `bootstrap.sh` lo instala con `--require-hashes --no-deps`. torch, triton y nvidia-* quedan fuera a propósito (`pod_runtime/torch.overrides`): son los de la imagen o los de `torch_spec`. El comando para regenerarlo está en la cabecera del propio archivo.
+- **Lo que esto no cubre.** Mientras entrena, quien tenga root en el host puede leer la RAM y la VRAM, y ahí están el dataset descifrado y el LoRA. El campo `image` de `remote.toml` no se aplica a un pod manual: la imagen es la que elijas en la consola.
+
 ## Todavía NO existe
 
 - **Adaptadores reales** de RunPod (endpoints, autenticación, etiquetas, cómo informa host/puerto SSH) y de SSH (fijar la huella del host; RunPod no da una contra la que comparar). Con ellos, los comandos `run` y `sweep`.
 - **Vigilante como proceso aparte**: hoy es un hilo del propio `run`; si matas el orquestador entero, solo `sweep` limpia.
-- **`requirements.lock` con hashes**: se genera cuando se decida el torch (`uv pip compile … --generate-hashes`); `bootstrap.sh` lo usa si existe.
 - **Borrado del text encoder tras el precache** y **sellado selectivo de checkpoints** (opciones de disco/descarga, ver abajo).
 
 ## Valores por defecto de `init`
@@ -164,8 +183,9 @@ Las ruedas de PyTorch traen su propio CUDA: la versión de CUDA de la imagen bas
 |---|---|
 | Imagen base, precio, tope de horas, disco, umbrales de red | `[runpod]` en `remote.toml` |
 | Repos de HF | `[huggingface] repos` |
-| Hiperparámetros y los flags de 12 GB | `[training]` (se valida con `LTX23TrainingConfig`) |
-| Qué se descarga en cada etapa | `pod/model_plan.py` (una función por etapa) |
+| Qué trainer usa el run | `[run] model` (`ltx23` o `krea2`) |
+| Hiperparámetros y los flags de 12 GB | `[training]` (se valida con `LTX23TrainingConfig` o, con `model = "krea2"`, `TrainingConfig`) |
+| Qué se descarga en cada etapa | `pod/model_plan.py` (una función por etapa y modelo) |
 | Qué torch se instala, versión de dependencias | Variables de `bootstrap.sh` y `pod_runtime/requirements.txt` |
 | Qué código viaja al pod | `BUNDLE_SPEC` en `remote_code_bundle.py` (un test avisa si falta un import) |
 | Qué condiciones del entorno detienen el job | `pod/env_report.evaluate` |

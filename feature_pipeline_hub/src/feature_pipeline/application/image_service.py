@@ -104,6 +104,9 @@ def make_square_thumbnail(image_path: str, size: int = THUMBNAIL_SIZE) -> Image.
 
 
 MAX_TRAINING_SIDE = 1024
+# The limits the Curate step offers. 1024 matches the local Krea 2 baseline; 1280 is the largest
+# side the Krea 2 pre-cache produces (precache_worker's max_side), for runs that train at 1280^2.
+NORMALIZE_SIDES: tuple[int, ...] = (1024, 1280)
 
 # Save settings per output format, chosen so the re-encode is not the thing that
 # costs quality: the resample already discarded detail, and a default-quality JPEG

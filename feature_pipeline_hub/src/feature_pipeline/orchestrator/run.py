@@ -17,6 +17,7 @@ The invariants this file exists to keep:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 import time
@@ -233,7 +234,11 @@ def execute_run(config: RemoteRunConfig, d: Deps) -> RunResult:
         key = d.keygen()
         archive = workdir / "dataset.age"
         package = package_dataset(Path(config.dataset.path).expanduser(), config.dataset.exclude,
-                                  key.recipient, archive, encryptor=d.encryptor)
+                                  key.recipient, archive, encryptor=d.encryptor,
+                                  include_curation=config.run.model == "krea2")
+        names_file = _save_names(Path(config.output.dir).expanduser() / config.run.name, package.names)
+        result.notes.append(f"the pod sees the dataset under opaque names; {names_file.name} maps them back "
+                            f"({package.scrubbed_images} image(s) had metadata removed)")
         resume_archive: Path | None = None
         resume_info: dict[str, object] | None = None
         if config.run.resume_from:
@@ -290,6 +295,41 @@ def execute_run(config: RemoteRunConfig, d: Deps) -> RunResult:
         )
         append_record(Path(config.safety.audit_log), record)
     return result
+
+
+def _save_names(dest: Path, names: Mapping[str, str]) -> Path:
+    """Beside the result, like `.checkpoints` and `.resume`, and readable only by the user.
+
+    `dest` itself must stay empty until the result arrives (receive_output refuses a used folder).
+    """
+    path = dest.with_name(dest.name + ".names.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(dict(names), f, indent=1, sort_keys=True, ensure_ascii=False)
+    os.chmod(path, 0o600)
+    return path
+
+
+def _clean_pod(session: RemoteSession, attempt: _Attempt, events: Events, pod: Pod | None) -> list[str]:
+    """Second pass, after the entrypoint's own wipe: remove what the run left, keeping only what
+    has not reached this machine yet. Runs on every pod, destroyed or not; on one the user created
+    it is the only thing that clears it."""
+    keep_sealed = ((events.find("sealed") is not None and attempt.received is None)
+                   or (events.find("resume_sealed") is not None and attempt.resume is None))
+    keep_outputs = events.find("plaintext_kept") is not None
+    notes = []
+    try:
+        code = session.run(jobmod.cleanup_command(keep_sealed=keep_sealed, keep_outputs=keep_outputs))
+    except OSError:
+        code = -1
+    where = f"pod {pod.id}" if pod is not None else "the pod"
+    if code != 0:
+        notes.append(f"{where} could not be cleaned (exit {code}): destroy it, it may still hold run files")
+    if keep_outputs:
+        notes.append(f"{where} could not seal its outputs, so they were LEFT UNENCRYPTED in "
+                     f"{jobmod.REMOTE_WORKDIR}/out as the only copy: rescue them or destroy the pod")
+    return notes
 
 
 def _package_resume(config: RemoteRunConfig, recipient: str, workdir: Path, d: Deps) -> tuple[Path, dict[str, object]]:
@@ -384,6 +424,7 @@ def _one_attempt(config: RemoteRunConfig, d: Deps, attempt: int, bundle: Bundle,
         out = _Attempt("error", events, notes=[f"attempt {attempt}: {type(e).__name__}: {e}"])
     finally:
         if session is not None:
+            out.notes += _clean_pod(session, out, events, pod)
             try:
                 session.close()
             except OSError:

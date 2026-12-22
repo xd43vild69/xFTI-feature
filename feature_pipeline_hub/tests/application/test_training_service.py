@@ -1361,3 +1361,31 @@ def test_model_arch_is_read_from_the_settings_keys() -> None:
     assert training_service.model_arch_of({"lora_key_prefix": "diffusion_model.", "lr": 1e-4}) == "ltx23"
     assert training_service.model_arch_of({"max_text_tokens": 384}) == "ltx23"
     assert training_service.model_arch_of({"lr": 1e-4, "lora_target": "attn+ff"}) == "krea2"
+
+
+def test_blueprint_merge_validates_against_the_active_models_config():
+    # LTX 2.3's own default is not a legal Krea 2 value, so validating its blueprint
+    # against the Krea 2 class used to reject an untouched config.
+    ltx_defaults = training_service.LTX23TrainingConfig().model_dump()
+    assert ltx_defaults["timestep_sampling"] == "shifted_logit_normal"
+
+    merged, extra = training_service.merge_training_config_overrides(
+        ltx_defaults, {"lr": 5e-5}, "ltx23"
+    )
+
+    assert merged["lr"] == 5e-5
+    assert merged["timestep_sampling"] == "shifted_logit_normal"
+    assert extra == []
+
+    with pytest.raises(ValidationError):
+        training_service.merge_training_config_overrides(ltx_defaults, {"lr": 5e-5})
+
+
+def test_blueprint_merge_reports_keys_the_active_model_does_not_know():
+    krea_defaults = training_service.TrainingConfig().model_dump()
+
+    _, extra = training_service.merge_training_config_overrides(
+        krea_defaults, {"lr": 5e-5, "conditioning_mode": "i2v"}
+    )
+
+    assert extra == ["conditioning_mode"]

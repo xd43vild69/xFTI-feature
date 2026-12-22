@@ -14,11 +14,12 @@ import streamlit as st
 import state
 import step_telemetry
 from feature_pipeline.application import recaption_service
+from feature_pipeline.application.recaption_service import RecaptionMethod
 from feature_pipeline.domain.models import DatasetSample, IngestionRun
 from feature_pipeline.infrastructure import recaption_runner
 
 MODE_KEY = "recaption_mode"
-REVISE_KEY = "recaption_revise"
+HOW_KEY = "recaption_how"
 
 MODE_LABELS = {
     "subject": "Subject (Character)",
@@ -38,32 +39,59 @@ MODE_HELP = {
 }
 
 
-def render_action(run: IngestionRun, selected: list[DatasetSample]) -> None:
-    """The recaption button for the selected images, for the gallery's selection bar.
+# What a recaption does with the caption an image already has. The first is the old
+# default; the other two show the model the current text (trigger word removed).
+HOW_LABELS: dict[RecaptionMethod, str] = {
+    "scratch": "Desde cero",
+    "add": "Añadir a lo escrito",
+    "revise": "Revisar lo escrito",
+}
+HOW_HELP: dict[RecaptionMethod, str] = {
+    "scratch": "Ignora el caption actual: la IA escribe uno nuevo y lo reemplaza.",
+    "add": "Conserva el caption y le agrega al final solo lo que aún no dice. Una imagen "
+    "sin caption se escribe desde cero.",
+    "revise": "Corrige solo lo que la imagen contradice y deja el resto con las mismas "
+    "palabras. Más lento: va imagen por imagen.",
+}
 
-    Selection itself (count, all/none/invert) lives in the bar, which only exists
-    while something is selected — so this never renders a disabled "Recaption 0".
+
+def render_action(run: IngestionRun, targets: list[DatasetSample]) -> None:
+    """The recaption button for the images the action bar's scope reaches.
+
+    Always drawn, so the action is findable before anything is selected; it is disabled,
+    with the reason as its tooltip, when there is nothing in scope or the GPU is busy.
     """
     try:
         recaption_runner.resolve_environment()
     except recaption_runner.RecaptionUnavailable as exc:
-        st.caption(f":material/info: {exc}")
+        st.button("Recaption", icon=":material/auto_awesome:", disabled=True,
+                  help=str(exc), key=f"selbar_recaption_{run.run_id}")
         return
 
     training_active = state.is_training_active()
     if training_active:
-        st.caption(":material/info: GPU busy training — recaption is paused until it finishes.")
+        reason = "La GPU está entrenando: el recaption espera a que termine."
+    elif not targets:
+        reason = "No hay imágenes en este alcance."
+    else:
+        reason = "Elige un modo y regenera los captions de estas imágenes con Qwen3-VL."
 
     if st.button(
-        f"Recaption {len(selected)}",
+        f"Recaption {len(targets)}" if targets else "Recaption",
         icon=":material/auto_awesome:",
         type="primary",
-        disabled=training_active,
-        help="Choose a focus mode and regenerate the captions of the selected images with Qwen3-VL.",
+        disabled=training_active or not targets,
+        help=reason,
         key=f"selbar_recaption_{run.run_id}",
     ):
         st.session_state.pop(MODE_KEY, None)
-        _render_recaption_dialog(run, selected)
+        _render_recaption_dialog(run, targets)
+
+
+def open_dialog(run: IngestionRun, targets: list[DatasetSample]) -> None:
+    """Open the recaption dialog on `targets` from somewhere other than its own button."""
+    st.session_state.pop(MODE_KEY, None)
+    _render_recaption_dialog(run, targets)
 
 
 @st.dialog("Recaption")
@@ -79,13 +107,14 @@ def _render_recaption_dialog(run: IngestionRun, samples: list[DatasetSample]) ->
         captions=list(MODE_HELP.values()),
     )
 
-    st.checkbox(
-        "Revise the current captions instead of writing new ones",
-        key=REVISE_KEY,
-        help="Each image is shown its caption and asked to change only what the picture "
-        "contradicts, keeping the rest in the same words. Slower (one image at a time) "
-        "and best for a few images; the previous caption is kept and can be restored.",
+    how = st.radio(
+        "Qué hacer con el caption actual",
+        list(HOW_LABELS),
+        key=HOW_KEY,
+        format_func=lambda key: HOW_LABELS[key],
+        captions=list(HOW_HELP.values()),
     )
+    st.caption("«Añadir» y «Revisar» envían una instrucción por imagen, así que tardan más que «Desde cero».")
 
     if st.button(
         f"Start recaption ({len(samples)})",
@@ -99,23 +128,27 @@ def _render_recaption_dialog(run: IngestionRun, samples: list[DatasetSample]) ->
             run,
             samples,
             mode=st.session_state.get(MODE_KEY) or "subject",
-            revise=bool(st.session_state.get(REVISE_KEY, False)),
+            method=how,
         )
 
 
 def run_batch(
-    run: IngestionRun, samples: list[DatasetSample], *, mode: str, revise: bool = False
+    run: IngestionRun,
+    samples: list[DatasetSample],
+    *,
+    mode: str,
+    method: RecaptionMethod = "scratch",
 ) -> None:
     """Recaption `samples` with live progress. Also used by the Metrics page's Images tab."""
     started = time.time()
     total = len(samples)
 
     progress = st.progress(0.0, text="Loading Qwen3-VL…")
-    done = failed = 0
+    done = failed = unchanged = 0
 
     with st.status(f"Recaptioning {total} image(s)", expanded=True) as status:
         for event in recaption_service.recaption_samples(
-            samples, run.concept.trigger_word, mode=mode, revise=revise
+            samples, run.concept.trigger_word, mode=mode, method=method
         ):
             if event.kind == "loaded":
                 status.write(f"Model loaded on {event.device} in {event.seconds}s.")
@@ -135,10 +168,14 @@ def run_batch(
                 sample = _find(samples, event.sample_id)
                 if sample is not None:
                     state.apply_recaption(
-                        sample, event.caption, source="revise" if revise else "recaption"
+                        sample, event.caption, source=recaption_service.HISTORY_SOURCE[method]
                     )
                 done += 1
                 progress.progress(done / total, text=f"{done}/{total} captioned")
+
+            elif event.kind == "unchanged":
+                unchanged += 1
+                progress.progress((done + unchanged) / total, text=f"{done}/{total} captioned")
 
             elif event.kind == "error":
                 failed += 1
@@ -151,6 +188,8 @@ def run_batch(
                 return
 
         label = f"Recaptioned {done}/{total}"
+        if unchanged:
+            label += f" · {unchanged} sin nada nuevo"
         if failed:
             label += f" · {failed} failed"
         status.update(label=label, state="complete", expanded=bool(failed))

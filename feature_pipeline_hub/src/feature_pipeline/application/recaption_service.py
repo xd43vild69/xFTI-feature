@@ -9,6 +9,7 @@ indistinguishable in shape from a hand-written one.
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import ValidationError
 
@@ -19,6 +20,7 @@ from feature_pipeline.application.caption_service import (
 from feature_pipeline.domain.caption_schema import (
     CaptionMode,
     CaptionSchemaError,
+    add_instruction_for,
     assemble_caption,
     parse_slots,
     revise_instruction_for,
@@ -38,7 +40,7 @@ from feature_pipeline.infrastructure import recaption_runner
 class RecaptionProgress:
     """One step of a batch: model loaded, an image captioned, or something failed."""
 
-    kind: str  # "loaded" | "caption" | "error" | "failed"
+    kind: str  # "loaded" | "caption" | "unchanged" | "error" | "failed"
     sample_id: str = ""
     caption: str = ""
     message: str = ""
@@ -46,17 +48,48 @@ class RecaptionProgress:
     seconds: float = 0.0
 
 
+# How a recaption treats the caption an image already has.
+RecaptionMethod = Literal["scratch", "add", "revise"]
+
+# What caption_history records for each, so "Deshacer caption" covers all three and the
+# history says which one wrote a caption.
+HISTORY_SOURCE: dict[RecaptionMethod, str] = {
+    "scratch": "recaption",
+    "add": "recaption_add",
+    "revise": "revise",
+}
+
+
+def merge_addition(existing: str, addition: str) -> str:
+    """The phrases of `addition` that `existing` does not already say, joined by commas.
+
+    A model asked to cover only what is missing still repeats itself now and then; a
+    phrase already present in the caption (any casing) is dropped so the caption does not
+    say the same thing twice. Empty when nothing is new, which the caller reports as an
+    unchanged caption rather than writing the same text back.
+    """
+    have = existing.lower()
+    kept: list[str] = []
+    for phrase in addition.split(","):
+        phrase = phrase.strip(" .")
+        if phrase and phrase.lower() not in have and phrase.lower() not in (k.lower() for k in kept):
+            kept.append(phrase)
+    return ", ".join(kept)
+
+
 def recaption_samples(
     samples: list[DatasetSample],
     trigger_word: str,
     mode: CaptionMode = "subject",
-    revise: bool = False,
+    method: RecaptionMethod = "scratch",
 ) -> Iterator[RecaptionProgress]:
     """Recaption `samples` under `mode`, yielding progress as each image comes back.
 
-    With `revise`, each image is shown its current caption (trigger word removed) and
-    asked to correct only what the picture contradicts, instead of writing a fresh one.
-    A sample with no caption is captioned fresh.
+    `method` decides what happens to the caption an image already has. `scratch` ignores
+    it and writes a new one. `add` shows the model the current caption (trigger word
+    removed), asks only for what it leaves out, and appends that to the end. `revise`
+    shows the same and asks the model to correct only what the picture contradicts. A
+    sample with no caption is captioned from scratch under any method.
 
     Yields rather than returns because a batch is slow enough (a few seconds of
     model load plus roughly two seconds per image) that the UI needs to show
@@ -66,16 +99,21 @@ def recaption_samples(
         return
 
     by_path = {sample.image_path: sample for sample in samples}
+    existing = {
+        sample.sample_id: strip_trigger_word(sample.caption, trigger_word).strip(" ,")
+        for sample in samples
+    }
 
     kwargs: dict = {}
-    if revise:
-        revisions = {
-            path: revise_instruction_for(mode, strip_trigger_word(sample.caption, trigger_word))
+    if method != "scratch":
+        build = add_instruction_for if method == "add" else revise_instruction_for
+        instructions = {
+            path: build(mode, existing[sample.sample_id])
             for path, sample in by_path.items()
-            if sample.caption.strip()
+            if existing[sample.sample_id]
         }
-        if revisions:
-            kwargs["instructions"] = revisions
+        if instructions:
+            kwargs["instructions"] = instructions
 
     for raw in recaption_runner.run_recaption(list(by_path), mode, **kwargs):
         # The runner is a dumb transport: it forwards every JSON object the worker
@@ -108,6 +146,19 @@ def recaption_samples(
                     kind="error", sample_id=sample.sample_id, message=str(exc)
                 )
                 continue
+
+            current = existing[sample.sample_id]
+            if method == "add" and current:
+                # Joined after parsing and before the trigger goes in, like every other
+                # path: the trigger is injected once, onto the whole caption.
+                addition = merge_addition(current, caption)
+                if not addition:
+                    yield RecaptionProgress(
+                        kind="unchanged", sample_id=sample.sample_id,
+                        message="Nada nuevo que añadir.",
+                    )
+                    continue
+                caption = f"{current}, {addition}"
 
             yield RecaptionProgress(
                 kind="caption",

@@ -184,7 +184,7 @@ def test_ltx23_train_settings_validation():
     assert settings.timestep_shift == 1.0
     assert settings.use_loss_weighting is False
     assert settings.conditioning_mode == "t2v"
-    assert settings.lr_schedule == "cosine"
+    assert settings.lr_schedule == "constant_with_warmup"
     assert settings.cond_noise_prob == 0.15
     assert settings.gradient_checkpointing is True
     assert LTX23TrainSettings(**valid | {"gradient_checkpointing": False}).gradient_checkpointing is False

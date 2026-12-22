@@ -19,6 +19,7 @@ from feature_pipeline.infrastructure.ingestion_repository import (
     load_ingestion_run,
     mark_duplicates,
     record_caption_change,
+    sample_ids_with_caption_history,
     save_ingestion_run,
     set_samples_excluded,
     update_sample_caption,
@@ -354,3 +355,22 @@ def test_deleting_a_run_deletes_its_caption_history(conn):
     delete_ingestion_run(conn, "r1")
 
     assert list_caption_history(conn, "r1-s0") == []
+
+
+def test_sample_ids_with_caption_history_reports_only_those_with_changes(conn):
+    save_ingestion_run(conn, _make_run("r1", n_samples=3))
+    record_caption_change(conn, "r1-s0", "a", "b", "recaption")
+    record_caption_change(conn, "r1-s2", "x", "y", "revise")
+
+    found = sample_ids_with_caption_history(conn, ["r1-s0", "r1-s1", "r1-s2", "missing"])
+
+    assert found == {"r1-s0", "r1-s2"}
+    assert sample_ids_with_caption_history(conn, []) == set()
+
+
+def test_sample_ids_with_caption_history_handles_more_ids_than_one_query_takes(conn):
+    save_ingestion_run(conn, _make_run("r1"))
+    record_caption_change(conn, "r1-s0", "a", "b", "recaption")
+    ids = [f"filler-{i}" for i in range(1200)] + ["r1-s0"]
+
+    assert sample_ids_with_caption_history(conn, ids) == {"r1-s0"}

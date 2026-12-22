@@ -276,6 +276,36 @@ def oversized_samples(
     ]
 
 
+def recoverable_samples(samples: list[DatasetSample], max_side: int) -> list[DatasetSample]:
+    """Samples an earlier normalization shrank below `max_side` that their original can refill.
+
+    A sample normalized to 1024 is no longer "oversized" for 1280, but its original still holds
+    the pixels: re-deriving it against `max_side` gives it back up to that limit. Only samples
+    whose original is known qualify; one without it has nothing larger to go back to.
+    """
+    return [
+        s
+        for s in samples
+        if s.derived_max_side is not None
+        and s.derived_max_side < max_side
+        and s.source_image_path
+        and not image_service.is_oversized(s.metrics.width, s.metrics.height, max_side)
+    ]
+
+
+def default_normalize_side(samples: list[DatasetSample]) -> int:
+    """The limit a run was last normalized to, or the 1024 baseline if it never was."""
+    used = [s.derived_max_side for s in samples if s.derived_max_side in image_service.NORMALIZE_SIDES]
+    return max(used) if used else image_service.MAX_TRAINING_SIDE
+
+
+def normalization_candidates(
+    samples: list[DatasetSample], max_side: int = image_service.MAX_TRAINING_SIDE
+) -> list[DatasetSample]:
+    """What normalizing to `max_side` would change: the oversized, then the recoverable."""
+    return oversized_samples(samples, max_side) + recoverable_samples(samples, max_side)
+
+
 @dataclass(frozen=True)
 class DerivationOutcome:
     """Per-sample record of one rewrite (rotation, downscale, or both).
@@ -345,7 +375,13 @@ def _rederive(
     sample.image_path = result.output_path
     sample.metrics = metrics
     sample.rotation_degrees = rotation_degrees % 360
-    sample.derived_max_side = max_side
+    # NULL means "no downscale in this derivation": an original that already fits the limit
+    # (a recovered 1024 sample whose source is smaller than the new limit) records none.
+    sample.derived_max_side = (
+        max_side
+        if max_side is not None and image_service.is_oversized(result.source_width, result.source_height, max_side)
+        else None
+    )
     # Only once the rewrite succeeded, and only if this is the first one: a sample
     # that came back to its original file (rotated full circle, never downscaled)
     # still needs to remember where that file is for the next edit.
@@ -394,10 +430,12 @@ def normalize_samples(
     destination_dir: str,
     max_side: int = image_service.MAX_TRAINING_SIDE,
 ) -> list[DerivationOutcome]:
-    """Downscale oversized samples to `max_side` and repoint them at the copies.
+    """Bring samples to `max_side` on their longest side and repoint them at the copies.
 
-    Samples already within `max_side` are skipped silently rather than re-encoded,
-    and any rotation the sample already carries is preserved through the rewrite.
+    Oversized samples are downscaled; samples an earlier, tighter normalization shrank are
+    re-derived from their original, which gives them back up to `max_side` (moving a run from
+    1024 to 1280 must not leave it at 1024). Samples already at their best for `max_side` are
+    skipped rather than re-encoded, and any rotation is preserved through the rewrite.
 
     Sharpness changes by construction: `compute_sharpness` reduces to a fixed 512px
     before measuring, and a 4000px source reaching that size through one Lanczos pass
@@ -407,10 +445,7 @@ def normalize_samples(
     """
     outcomes: list[DerivationOutcome] = []
 
-    for sample in samples:
-        if not image_service.is_oversized(sample.metrics.width, sample.metrics.height, max_side):
-            continue
-
+    for sample in normalization_candidates(samples, max_side):
         outcomes.append(
             _rederive(
                 conn,

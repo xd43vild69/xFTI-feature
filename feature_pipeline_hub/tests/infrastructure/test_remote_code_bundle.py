@@ -30,8 +30,12 @@ def test_bundle_holds_only_the_whitelist(tmp_path):
         modes = {m.name: m.mode for m in t.getmembers()}
     assert names == {f"{BUNDLE_PREFIX}/{f}" for f in bundle.files}
     joined = " ".join(names)
-    for never in ("HF_token", "streamlit", "ui/", "mcp_server", "__pycache__", ".env", "remote.toml", "krea2", "minimax"):
+    for never in ("HF_token", "streamlit", "ui/", "mcp_server", "__pycache__", ".env", "remote.toml", "minimax"):
         assert never not in joined
+    # Both trainers travel, each with its own package; the hub's code for them does not.
+    for needed in ("workers/train_worker.py", "workers/precache_worker.py", "workers/krea2/config.py",
+                   "workers/train_ltx23_worker.py", "workers/ltx23/config.py"):
+        assert f"{BUNDLE_PREFIX}/{needed}" in names
     assert modes[f"{BUNDLE_PREFIX}/pod_runtime/bootstrap.sh"] == 0o755
 
 
@@ -80,13 +84,14 @@ def test_bootstrap_script_is_valid_shell():
 
 def test_hidden_files_such_as_macos_resource_forks_are_never_bundled(tmp_path):
     # Real case: workers/ltx23/ holds "._config.py" beside "config.py", and it is not Python.
-    for spec in ("src/feature_pipeline/pod", "workers/ltx23"):
+    for spec in ("src/feature_pipeline/pod", "workers/ltx23", "workers/krea2"):
         (tmp_path / spec).mkdir(parents=True)
         (tmp_path / spec / "real.py").write_text("x = 1")
         (tmp_path / spec / "._real.py").write_bytes(b"\x00\x05\x16\x07")
     for f in ("src/feature_pipeline/__init__.py", "src/feature_pipeline/infrastructure/__init__.py",
               "src/feature_pipeline/infrastructure/remote_package.py", "src/feature_pipeline/infrastructure/remote_output.py",
               "workers/_telemetry.py", "workers/precache_ltx23_worker.py", "workers/train_ltx23_worker.py",
+              "workers/precache_worker.py", "workers/train_worker.py",
               "pod_runtime/bootstrap.sh", "pod_runtime/ensure_age.sh", "pod_runtime/requirements.txt"):
         (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / f).write_text("")

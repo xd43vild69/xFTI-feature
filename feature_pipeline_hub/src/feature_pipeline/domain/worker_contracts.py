@@ -111,8 +111,8 @@ class LTX23TrainSettings(_StrictSettings):
     lora_rank: int = Field(gt=0)
     lora_alpha: int = Field(gt=0)
     batch_size: int = Field(default=1, gt=0)
-    grad_accum_steps: int = Field(default=4, gt=0)
-    save_every: int = Field(default=200, gt=0)
+    grad_accum_steps: int = Field(default=1, gt=0)
+    save_every: int = Field(default=250, gt=0)
     seed: int = Field(default=314159, ge=0)
     warmup_steps: int = Field(default=100, ge=0)
     min_lr_ratio: float = Field(default=0.05, ge=0.0, le=1.0)
@@ -138,7 +138,7 @@ class LTX23TrainSettings(_StrictSettings):
     use_loss_weighting: bool = False
     caption_dropout_prob: float = Field(default=0.05, ge=0.0, le=1.0)
     conditioning_mode: Literal["t2v", "i2v"] = "t2v"
-    lr_schedule: Literal["constant_with_warmup", "cosine"] = "cosine"
+    lr_schedule: Literal["constant_with_warmup", "cosine"] = "constant_with_warmup"
     cond_noise_prob: float = Field(default=0.15, ge=0.0, le=1.0)
     cond_noise_scale: float = Field(default=0.03, ge=0.0)
     use_ema: bool = True

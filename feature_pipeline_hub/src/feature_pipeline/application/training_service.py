@@ -130,14 +130,16 @@ class LTX23TrainingConfig(BaseModel):
     checkpoint_name: str = ""
     # Resolution of the VAE pre-cache. Hub-side only: the trainer reads each latent's own
     # shape, so this goes to the pre-cache worker and never into the train settings.
-    target_area: int = Field(default=512 * 512, gt=0)
-    total_steps: int = Field(default=2400, gt=0)
-    lr: float = Field(default=1.0e-4, gt=0)
+    # 768^2 is the largest area measured on 12 GB (11.06 GB peak); 512^2 left a face only a
+    # few latent cells wide. Mirrors workers/ltx23/config.py DEFAULTS: keep them in step.
+    target_area: int = Field(default=768 * 768, gt=0)
+    total_steps: int = Field(default=3000, gt=0)
+    lr: float = Field(default=2.0e-4, gt=0)
     lora_rank: int = Field(default=32, gt=0)
     lora_alpha: int = Field(default=32, gt=0)
     batch_size: int = Field(default=1, gt=0)
-    grad_accum_steps: int = Field(default=4, gt=0)
-    save_every: int = Field(default=200, gt=0)
+    grad_accum_steps: int = Field(default=1, gt=0)
+    save_every: int = Field(default=250, gt=0)
     seed: int = Field(default=314159, ge=0)
     warmup_steps: int = Field(default=100, ge=0)
     min_lr_ratio: float = Field(default=0.05, ge=0.0, le=1.0)
@@ -161,7 +163,7 @@ class LTX23TrainingConfig(BaseModel):
     use_loss_weighting: bool = False
     caption_dropout_prob: float = Field(default=0.05, ge=0.0, le=1.0)
     conditioning_mode: Literal["t2v", "i2v"] = "t2v"
-    lr_schedule: Literal["constant_with_warmup", "cosine"] = "cosine"
+    lr_schedule: Literal["constant_with_warmup", "cosine"] = "constant_with_warmup"
     cond_noise_prob: float = Field(default=0.15, ge=0.0, le=1.0)
     cond_noise_scale: float = Field(default=0.03, ge=0.0)
     use_ema: bool = True
@@ -171,18 +173,26 @@ class LTX23TrainingConfig(BaseModel):
 
 
 def merge_training_config_overrides(
-    current: dict, overrides: dict
+    current: dict, overrides: dict, target_model: str = "krea2"
 ) -> tuple[dict, list[str]]:
-    """Merge a pasted JSON blueprint onto `current`, validated via TrainingConfig's own bounds.
+    """Merge a pasted JSON blueprint onto `current`, validated via the model's own config bounds.
+
+    `target_model` picks the config class: `"ltx23"` validates against
+    `LTX23TrainingConfig`, anything else against the Krea 2 `TrainingConfig`. The two share
+    field names with different allowed values (`timestep_sampling`, for one), so validating
+    one model's blueprint against the other's class rejects perfectly good defaults.
 
     Returns (new_config_dict, ignored_extra_keys). Raises pydantic.ValidationError if a
     known field's value has the wrong type or is out of bounds — callers should reject the
     whole apply and surface that message rather than commit a partially-invalid config.
     """
-    known = set(TrainingConfig.model_fields)
+    model_cls: type[BaseModel] = (
+        LTX23TrainingConfig if target_model == "ltx23" else TrainingConfig
+    )
+    known = set(model_cls.model_fields)
     extra_keys = sorted(set(overrides) - known)
     merged = {**current, **{k: v for k, v in overrides.items() if k in known}}
-    return TrainingConfig(**merged).model_dump(), extra_keys
+    return model_cls(**merged).model_dump(), extra_keys
 
 
 class PrecacheFailed(RuntimeError):

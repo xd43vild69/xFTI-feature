@@ -35,7 +35,50 @@ from feature_pipeline.infrastructure.remote_package import run_keygen
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 SMOKE_STEPS = 50
-FULL_STEPS = 2000
+FULL_STEPS = 2500
+
+# The [training] section `init` writes for the 5090 (32 GB). Unlike the 12 GB local defaults it
+# trains attention + FF at rank 64, at 1024^2 (target_area also sets the pre-cache, so a smoke
+# run builds the cache a full run would use), with checkpointing and offload off: on 32 GB they
+# only cost speed. Loss weighting stays off: on top of 2e-4, rank 64 and FF it is the likeliest
+# thing to burn a run, and it makes the loss incomparable with earlier runs. Change it here.
+REMOTE_TRAINING: dict[str, object] = {
+    "target_area": 1024 * 1024,
+    "lora_only_attn": False,
+    "lora_rank": 64,
+    "lora_alpha": 64,
+    "lr": 2e-4,
+    "lr_schedule": "constant_with_warmup",
+    "warmup_steps": 100,
+    "grad_accum_steps": 1,
+    "save_every": 250,
+    "use_loss_weighting": False,
+    "caption_dropout_prob": 0.05,
+    "weight_decay": 0.0,
+    "low_vram_12gb": False,
+    "activation_offload": False,
+    "gradient_checkpointing": False,
+}
+
+# The same for Krea 2 (TrainingConfig). 1280^2 is the largest area the pre-cache produces
+# (precache_worker's max_side is 1280), and on 32 GB it needs neither activation offload nor
+# ffn_chunks, which exist to fit 12 GB. Gradient checkpointing stays on: it is the path every Krea 2
+# measurement was taken on, and nothing about the memory of a 1280^2 run without it has been measured.
+# Rank 64 on attention + FF is more than the local 48 because the VRAM allows it. Not yet run on a pod.
+REMOTE_TRAINING_KREA2: dict[str, object] = {
+    "target_area": 1280 * 1280,
+    "lora_rank": 64,
+    "lora_alpha": 64,
+    "lora_target": "attn+ff",
+    "lr": 1e-4,
+    "lr_scheduler": "cosine",
+    "save_every": 250,
+    "optimizer": "adamw8bit_paged",
+    "gradient_checkpointing": True,
+    "activation_offload": False,
+}
+TEMPLATES: dict[str, dict[str, object]] = {"ltx23": REMOTE_TRAINING, "krea2": REMOTE_TRAINING_KREA2}
+FULL_STEPS_BY_MODEL = {"ltx23": FULL_STEPS, "krea2": 2000}
 
 # What `init` assumes unless told otherwise. Change a value here, not in the questions.
 DEFAULT_IMAGE = "runpod/pytorch:3.1.0-cu1281-torch280-ubuntu2404"  # the one tested on a pod (2026-12-18)
@@ -229,8 +272,13 @@ def run_init(
     now: Callable[[], datetime] | None = None,
     ssh_fallbacks: tuple[str, ...] = DEFAULT_SSH_KEYS,
     age_key_default: str = DEFAULT_AGE_KEY,
+    model: str = "ltx23",
 ) -> RemoteRunConfig:
-    """Write `out_path`. `defaults_path=None` neither reads nor writes remembered answers."""
+    """Write `out_path`. `defaults_path=None` neither reads nor writes remembered answers.
+
+    `model` picks the trainer ("ltx23" or "krea2") and with it the [training] template and repos."""
+    if model not in TEMPLATES:
+        raise InitAborted(f"unknown model '{model}' (use one of: {', '.join(TEMPLATES)})")
     which = which or shutil.which
     run = run or subprocess.run
     p = prompter
@@ -287,7 +335,7 @@ def run_init(
 
     smoke = mode == "smoke"
     config = RemoteRunConfig.model_validate({
-        "run": {"name": name, "mode": mode, "stop_after": "precache" if smoke else "full"},
+        "run": {"name": name, "model": model, "mode": mode, "stop_after": "precache" if smoke else "full"},
         "dataset": DatasetSection(path=dataset_dir).model_dump(),
         "output": {"dir": output_dir},
         "crypto": {"age_identity": identity, "age_recipient": recipient},
@@ -295,9 +343,7 @@ def run_init(
                    "api_key_env": api_env, "container_disk_gb": SMOKE_DISK_GB if smoke else FULL_DISK_GB},
         "ssh": {"private_key": ssh_key},
         "huggingface": {"token_env": hf_env},
-        # The remote GPU has 32 GB: the 12 GB flags would only make it slower.
-        "training": {"total_steps": SMOKE_STEPS if smoke else FULL_STEPS,
-                     "low_vram_12gb": False, "activation_offload": False},
+        "training": {"total_steps": SMOKE_STEPS if smoke else FULL_STEPS_BY_MODEL[model], **TEMPLATES[model]},
     })
     out_path.write_text(render_config(config), encoding="utf-8")
     if os.name == "posix":

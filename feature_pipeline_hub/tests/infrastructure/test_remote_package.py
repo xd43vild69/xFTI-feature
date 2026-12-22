@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from feature_pipeline.infrastructure.remote_package import (
     MANIFEST_NAME,
@@ -17,7 +18,9 @@ from feature_pipeline.infrastructure.remote_package import (
     list_dataset_files,
     manifest_digest,
     package_dataset,
+    scrub_image,
 )
+from tests.fake_images import png_bytes
 
 
 # A pass-through "cipher": the tests cover selection, manifest and safety, not age itself.
@@ -33,12 +36,36 @@ def plain_decrypt(identity_path, archive):
         yield f
 
 
+def _jpeg(color=(200, 30, 60), *, gps_marker: bytes = b"", comment: bytes = b"", trailer: bytes = b"",
+          icc: bytes = b"") -> bytes:
+    """A real JPEG with EXIF (camera serial + GPS in it), an optional comment, ICC profile and data
+    appended after the end marker, as phones write them."""
+    exif = Image.Exif()
+    exif[0x0110] = "PhoneModel"  # Model
+    exif[0xA431] = "SERIAL-1234"  # BodySerialNumber
+    exif[0x8825] = {2: (40.0, 25.0, 0.0), 1: "N"}  # GPS IFD
+    exif[0x0112] = 6  # Orientation: the LTX workers never apply it
+    buf = io.BytesIO()
+    kwargs = {"icc_profile": icc} if icc else {}
+    Image.new("RGB", (16, 8), color).save(buf, "JPEG", quality=95, exif=exif.tobytes(), comment=comment, **kwargs)
+    data = buf.getvalue()
+    if gps_marker:  # a marker inside APP1 that must disappear with it
+        data = data[:2] + b"\xff\xe1" + (len(gps_marker) + 2 + 6).to_bytes(2, "big") + b"Exif\x00\x00" + gps_marker + data[2:]
+    return data + trailer
+
+
+def _pixels(data: bytes) -> bytes:
+    with Image.open(io.BytesIO(data)) as im:
+        return im.convert("RGB").tobytes()
+
+
 def _dataset(tmp_path: Path) -> Path:
     root = tmp_path / "data"
     (root / "sub").mkdir(parents=True)
-    for name in ("a.png", "sub/b.jpg"):
-        (root / name).write_bytes(b"PIXELDATA-" + name.encode())
-        (root / name).with_suffix(".txt").write_text(f"caption of {name}")
+    (root / "a.png").write_bytes(png_bytes(metadata=b"GPS-OF-A"))
+    (root / "sub" / "maria_garcia.jpg").write_bytes(_jpeg(gps_marker=b"GPS-OF-B"))
+    for name, caption in (("a.png", "caption of a.png"), ("sub/maria_garcia.jpg", "caption of b")):
+        (root / name).with_suffix(".txt").write_text(caption)
     return root
 
 
@@ -51,15 +78,29 @@ def _members(archive: Path) -> set[str]:
         return set(t.getnames())
 
 
-def test_roundtrip_restores_every_file_byte_for_byte(tmp_path):
+def test_roundtrip_keeps_pixels_and_captions_under_opaque_names(tmp_path):
     root = _dataset(tmp_path)
     result = _pack(root, tmp_path / "ds.age")
     out = tmp_path / "pod"
     manifest = extract_archive(result.archive, tmp_path / "id", out, decryptor=plain_decrypt)
     assert manifest_digest(manifest) == result.manifest_digest
     assert result.file_count == 4
-    for rel in ("a.png", "a.txt", "sub/b.jpg", "sub/b.txt"):
-        assert (out / rel).read_bytes() == (root / rel).read_bytes()
+    assert result.names == {"00001.png": "a.png", "00001.txt": "a.txt",
+                            "d001/00002.jpg": "sub/maria_garcia.jpg", "d001/00002.txt": "sub/maria_garcia.txt"}
+    for opaque, original in result.names.items():
+        got, sent = (out / opaque).read_bytes(), (root / original).read_bytes()
+        if opaque.endswith(".txt"):
+            assert got == sent  # captions travel untouched
+        else:
+            assert _pixels(got) == _pixels(sent)  # nothing re-encoded
+    assert result.scrubbed_images == 2
+
+
+def test_no_original_name_or_metadata_reaches_the_archive(tmp_path):
+    root = _dataset(tmp_path)
+    raw = _pack(root, tmp_path / "ds.age").archive.read_bytes()
+    for leaked in (b"maria_garcia", b"sub/", b"GPS-OF-A", b"GPS-OF-B", b"SERIAL-1234", b"PhoneModel", b"Exif"):
+        assert leaked not in raw
 
 
 def test_only_images_and_captions_travel(tmp_path):
@@ -67,18 +108,18 @@ def test_only_images_and_captions_travel(tmp_path):
     for stray in (".env", "notes.md", "export.json", "sub/thumbs.db"):
         (root / stray).write_text("private")
     result = _pack(root, tmp_path / "ds.age")
-    assert _members(result.archive) == {MANIFEST_NAME, "a.png", "a.txt", "sub/b.jpg", "sub/b.txt"}
+    assert _members(result.archive) == {MANIFEST_NAME, "00001.png", "00001.txt", "d001/00002.jpg", "d001/00002.txt"}
 
 
 def test_excluded_image_takes_its_caption_with_it(tmp_path):
     root = _dataset(tmp_path)
     result = _pack(root, tmp_path / "ds.age", exclude=["sub"])
-    assert _members(result.archive) == {MANIFEST_NAME, "a.png", "a.txt"}
+    assert _members(result.archive) == {MANIFEST_NAME, "00001.png", "00001.txt"}
     # Excluding only the image must not leave its caption travelling alone.
     (root / "c.png").write_bytes(b"x")
     (root / "c.txt").write_text("c")
     result = _pack(root, tmp_path / "ds2.age", exclude=["c.png"])
-    assert "c.txt" not in _members(result.archive)
+    assert "c.txt" not in result.names.values() and len(result.names) == 4
 
 
 def test_symlinks_are_not_followed_and_are_counted(tmp_path):
@@ -109,7 +150,7 @@ def test_archive_is_normalized(tmp_path):
 def test_a_tampered_file_is_detected(tmp_path):
     result = _pack(_dataset(tmp_path), tmp_path / "ds.age")
     data = result.archive.read_bytes()
-    result.archive.write_bytes(data.replace(b"PIXELDATA-a.png", b"PIXELDATA-X.png"))
+    result.archive.write_bytes(data.replace(b"caption of a.png", b"caption of X.png"))
     with pytest.raises(PackageError, match="hash"):
         extract_archive(result.archive, tmp_path / "id", tmp_path / "pod", decryptor=plain_decrypt)
 
@@ -178,9 +219,9 @@ def test_real_age_roundtrip(tmp_path):
     identity.write_text(key.identity)
     root = _dataset(tmp_path)
     result = package_dataset(root, [], key.recipient, tmp_path / "ds.age")
-    assert b"PIXELDATA" not in result.archive.read_bytes()
+    assert b"caption of" not in result.archive.read_bytes()
     extract_archive(result.archive, identity, tmp_path / "pod")
-    assert (tmp_path / "pod" / "a.png").read_bytes() == (root / "a.png").read_bytes()
+    assert (tmp_path / "pod" / "00001.txt").read_bytes() == (root / "a.txt").read_bytes()
 
 
 def test_a_member_larger_than_the_manifest_says_is_refused_before_it_is_written(tmp_path):
@@ -256,3 +297,54 @@ def test_an_unrelated_keygen_failure_is_not_retried_into_a_post_quantum_key():
     with pytest.raises(PackageError):
         generate_ephemeral_key(run)
     assert len(calls) == 1
+
+
+# ── Metadata removal ─────────────────────────────────────────────────────────
+
+
+def test_jpeg_loses_exif_comments_and_trailers_but_keeps_pixels_and_colour_profile(tmp_path):
+    icc = b"ICC-PROFILE-BYTES" * 4
+    original = _jpeg(comment=b"shot at home", trailer=b"SAMSUNG-TRAILER-GPS", icc=icc)
+    clean = scrub_image(original, ".jpg")
+    assert _pixels(clean) == _pixels(original)
+    with Image.open(io.BytesIO(clean)) as im:
+        assert not im.getexif() and "comment" not in im.info
+        assert im.info.get("icc_profile") == icc
+    for leaked in (b"SERIAL-1234", b"PhoneModel", b"shot at home", b"SAMSUNG-TRAILER"):
+        assert leaked not in clean
+
+
+def test_png_keeps_only_what_decoding_needs():
+    original = png_bytes(metadata=b"GPS 40N")
+    clean = scrub_image(original, ".PNG")
+    assert b"GPS" not in clean and b"tEXt" not in clean
+    assert _pixels(clean) == _pixels(original)
+    assert scrub_image(clean + b"appended", ".png") == clean
+
+
+def test_webp_loses_exif_and_xmp():
+    exif = Image.Exif()
+    exif[0xA431] = "SERIAL-1234"
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), (1, 2, 3)).save(buf, "WEBP", lossless=True, exif=exif.tobytes(), xmp=b"<x:xmpmeta>HOME</x:xmpmeta>")
+    original = buf.getvalue()
+    assert b"SERIAL-1234" in original
+    clean = scrub_image(original, ".webp")
+    assert b"SERIAL-1234" not in clean and b"HOME" not in clean
+    assert _pixels(clean) == _pixels(original)
+    with Image.open(io.BytesIO(clean)) as im:
+        assert not im.getexif()
+
+
+@pytest.mark.parametrize("suffix", [".jpg", ".png", ".webp"])
+def test_an_image_that_cannot_be_parsed_is_refused_not_sent_as_is(suffix):
+    with pytest.raises(PackageError, match="metadata"):
+        scrub_image(b"definitely not an image", suffix)
+
+
+def test_a_dataset_with_an_unparseable_image_is_refused(tmp_path):
+    root = _dataset(tmp_path)
+    (root / "broken.jpg").write_bytes(b"\xff\xd8garbage")
+    (root / "broken.txt").write_text("c")
+    with pytest.raises(PackageError, match="exclude it"):
+        _pack(root, tmp_path / "ds.age")

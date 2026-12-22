@@ -32,6 +32,18 @@ MIN_CONTAINER_DISK_GB = 150
 MIN_PRECACHE_DISK_GB = 90
 
 
+# Which trainer a remote run uses. Each one pulls its own Hugging Face repos; `huggingface.repos`
+# left empty takes these, in the order the pod's download plan expects them.
+ModelArch = Literal["ltx23", "krea2"]
+DEFAULT_REPOS: dict[str, list[str]] = {
+    # base model, then the NF4 weights
+    "ltx23": ["diffusers/LTX-2.3-Diffusers", "AcademiaSD/LTX23_NF4"],
+    # one repo holds the text encoder, the VAE and the pre-quantized NF4 transformer (~16 GB)
+    "krea2": ["AcademiaSD/Krea-2-NF4-for-LoRA-Training"],
+}
+REPO_COUNT: dict[str, int] = {model: len(repos) for model, repos in DEFAULT_REPOS.items()}
+
+
 def find_secrets(text: str) -> list[str]:
     """Names of the secret kinds found in `text`; never the matched content."""
     return [name for name, pattern in SECRET_PATTERNS if pattern.search(text)]
@@ -43,6 +55,8 @@ class _Strict(BaseModel):
 
 class RunSection(_Strict):
     name: str
+    # Absent in a remote.toml written before Krea 2 could train remotely: those were all LTX runs.
+    model: ModelArch = "ltx23"
     # "smoke" is the short validation run: few steps, and a dataset with no real data.
     mode: Literal["smoke", "full"] = "smoke"
     # "precache" ends the run once the cache is built: no transformer download, no training. It
@@ -140,10 +154,8 @@ class SshSection(_Strict):
 
 class HuggingfaceSection(_Strict):
     token_env: str = "HF_TOKEN"
-    # What the pod downloads. The defaults are the repos the local app already uses.
-    repos: list[str] = Field(
-        default_factory=lambda: ["diffusers/LTX-2.3-Diffusers", "AcademiaSD/LTX23_NF4"]
-    )
+    # What the pod downloads. Empty takes the run's model's DEFAULT_REPOS (the ones the local app uses).
+    repos: list[str] = Field(default_factory=list)
 
     @field_validator("token_env")
     @classmethod
@@ -178,12 +190,18 @@ class RemoteRunConfig(_Strict):
     ssh: SshSection
     huggingface: HuggingfaceSection = Field(default_factory=HuggingfaceSection)
     safety: SafetySection = Field(default_factory=SafetySection)
-    # Validated against LTX23TrainingConfig by the application layer; kept as a plain
-    # mapping here because the domain does not import from application.
+    # Validated against the run's model's training config (LTX23TrainingConfig or TrainingConfig) by
+    # the application layer; kept as a plain mapping here because the domain does not import from it.
     training: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _phases_and_disk(self) -> "RemoteRunConfig":
+        if not self.huggingface.repos:
+            self.huggingface.repos = list(DEFAULT_REPOS[self.run.model])
+        elif len(self.huggingface.repos) != REPO_COUNT[self.run.model]:
+            raise ValueError(
+                f"[huggingface] repos for {self.run.model} lists {REPO_COUNT[self.run.model]} repo(s) "
+                f"({', '.join(DEFAULT_REPOS[self.run.model])}); leave it out to use those")
         if self.run.stop_after != "full" and self.run.mode != "smoke":
             raise ValueError("stop_after is only for smoke runs: a real run must go all the way through")
         if self.run.stop_after == "full" and self.runpod.container_disk_gb < MIN_CONTAINER_DISK_GB:

@@ -9,7 +9,10 @@ from feature_pipeline.application.dataset_service import (
     compute_content_hash,
     create_ingestion_run,
     ingest_concept_from_folder,
+    default_normalize_side,
+    normalization_candidates,
     normalize_samples,
+    recoverable_samples,
     oversized_samples,
     revalidate_samples,
     rotate_sample,
@@ -709,3 +712,70 @@ def test_normalize_samples_records_the_original_as_the_source(tmp_path: Path):
     assert sample.source_image_path == original_path
     assert sample.derived_max_side == 1024
     assert sample.rotation_degrees == 0
+
+
+def _normalize(tmp_path: Path, run: IngestionRun, max_side: int):
+    conn = get_connection(str(tmp_path / "test.db"))
+    try:
+        save_ingestion_run(conn, run)
+        outcomes = normalize_samples(conn, run.concept.samples, str(tmp_path / "derived"), max_side)
+        reloaded = load_ingestion_run(conn, run.run_id)
+    finally:
+        conn.close()
+    return outcomes, reloaded
+
+
+def test_normalizing_to_1280_refills_a_sample_shrunk_to_1024_from_its_original(tmp_path: Path):
+    run = _oversized_run(tmp_path, size=(2400, 1600))
+    _normalize(tmp_path, run, 1024)
+    sample = run.concept.samples[0]
+    assert (sample.metrics.width, sample.metrics.height) == (1024, 683)
+    # No longer above 1280, but its original still holds the pixels.
+    assert oversized_samples([sample], 1280) == []
+    assert normalization_candidates([sample], 1280) == [sample]
+
+    outcomes, reloaded = _normalize(tmp_path, run, 1280)
+
+    assert [o.new_size for o in outcomes] == [(1280, 853)]
+    assert outcomes[0].source_size == (2400, 1600)  # rebuilt from the original, not upscaled
+    assert reloaded is not None
+    stored = reloaded.concept.samples[0]
+    assert (stored.metrics.width, stored.metrics.height) == (1280, 853)
+    assert stored.derived_max_side == 1280
+
+
+def test_a_recovered_sample_whose_original_fits_records_no_downscale(tmp_path: Path):
+    run = _oversized_run(tmp_path, size=(1200, 800))
+    _normalize(tmp_path, run, 1024)
+    assert run.concept.samples[0].derived_max_side == 1024
+
+    outcomes, _ = _normalize(tmp_path, run, 1280)
+
+    sample = run.concept.samples[0]
+    assert [o.new_size for o in outcomes] == [(1200, 800)]
+    assert sample.derived_max_side is None
+    # Nothing left to do at either limit... except shrinking it again to 1024.
+    assert normalization_candidates([sample], 1280) == []
+    assert normalization_candidates([sample], 1024) == [sample]
+
+
+def test_going_back_down_from_1280_to_1024_shrinks_again(tmp_path: Path):
+    run = _oversized_run(tmp_path, size=(2400, 1600))
+    _normalize(tmp_path, run, 1280)
+    outcomes, _ = _normalize(tmp_path, run, 1024)
+    assert [o.new_size for o in outcomes] == [(1024, 683)]
+
+
+def test_a_sample_with_no_known_original_is_never_offered_for_recovery(tmp_path: Path):
+    run = _oversized_run(tmp_path, size=(800, 600))
+    sample = run.concept.samples[0]
+    sample.derived_max_side = 1024  # recorded, but the original's path was never tracked
+    sample.source_image_path = ""
+    assert recoverable_samples([sample], 1280) == []
+
+
+def test_the_default_limit_follows_what_the_run_was_last_normalized_to(tmp_path: Path):
+    run = _oversized_run(tmp_path)
+    assert default_normalize_side(run.concept.samples) == 1024
+    _normalize(tmp_path, run, 1280)
+    assert default_normalize_side(run.concept.samples) == 1280

@@ -264,3 +264,19 @@ def test_revise_instruction_with_no_caption_is_the_plain_instruction():
     from feature_pipeline.domain.caption_schema import instruction_for, revise_instruction_for
 
     assert revise_instruction_for("location", "   ") == instruction_for("location")
+
+
+def test_add_instruction_quotes_the_caption_and_asks_only_for_what_is_missing():
+    from feature_pipeline.domain.caption_schema import add_instruction_for, instruction_for
+
+    prompt = add_instruction_for("subject", 'a man in a "red" coat')
+
+    assert "a man in a 'red' coat" in prompt
+    assert "Do not repeat it" in prompt
+    assert prompt.endswith(instruction_for("subject"))
+
+
+def test_add_instruction_with_no_caption_is_the_plain_instruction():
+    from feature_pipeline.domain.caption_schema import add_instruction_for, instruction_for
+
+    assert add_instruction_for("location", "   ") == instruction_for("location")

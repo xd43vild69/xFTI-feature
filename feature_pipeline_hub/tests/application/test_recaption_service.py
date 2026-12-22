@@ -263,7 +263,7 @@ def test_revise_sends_each_image_its_own_caption_without_the_trigger(monkeypatch
     runner = _fake_runner([])
     monkeypatch.setattr(recaption_service.recaption_runner, "run_recaption", runner)
 
-    list(recaption_service.recaption_samples(samples, "ohwx", revise=True))
+    list(recaption_service.recaption_samples(samples, "ohwx", method="revise"))
 
     sent = runner.calls[0]["instructions"]
     assert set(sent) == {"/data/a.png"}
@@ -271,10 +271,112 @@ def test_revise_sends_each_image_its_own_caption_without_the_trigger(monkeypatch
     assert "ohwx" not in sent["/data/a.png"]
 
 
-def test_without_revise_no_per_image_prompts_are_sent(monkeypatch):
+def test_from_scratch_sends_no_per_image_prompts(monkeypatch):
     runner = _fake_runner([])
     monkeypatch.setattr(recaption_service.recaption_runner, "run_recaption", runner)
 
     list(recaption_service.recaption_samples([_sample("s1", "/data/a.png")], ""))
 
     assert runner.calls[0]["instructions"] is None
+
+
+def _caption_event(path: str, reply: str) -> dict:
+    return {"event": "caption", "path": path, "caption": reply, "seconds": 1.0}
+
+
+def _run(monkeypatch, samples, events, method, trigger="ohwx"):
+    runner = _fake_runner(events)
+    monkeypatch.setattr(recaption_service.recaption_runner, "run_recaption", runner)
+    results = list(recaption_service.recaption_samples(samples, trigger, method=method))
+    return runner, [r for r in results if r.kind != "loaded"]
+
+
+def test_from_scratch_replaces_the_old_caption_and_ignores_it(monkeypatch):
+    samples = [_sample("s1", "/data/a.png", caption="ohwx, an old caption")]
+
+    runner, results = _run(
+        monkeypatch, samples, [_caption_event("/data/a.png", _subject_reply())], "scratch"
+    )
+
+    assert runner.calls[0]["instructions"] is None
+    assert results[0].caption.startswith("ohwx, medium shot")
+    assert "old caption" not in results[0].caption
+
+
+def test_add_sends_the_current_caption_and_appends_only_what_is_new(monkeypatch):
+    samples = [_sample("s1", "/data/a.png", caption="ohwx, medium shot, soft studio lighting")]
+    reply = _subject_reply(
+        shot="", lighting="", pose="standing facing camera", clothing="black leather jacket",
+        background="",
+    )
+
+    runner, results = _run(monkeypatch, samples, [_caption_event("/data/a.png", reply)], "add")
+
+    prompt = runner.calls[0]["instructions"]["/data/a.png"]
+    assert "medium shot, soft studio lighting" in prompt and "ohwx" not in prompt
+    assert results[0].kind == "caption"
+    assert results[0].caption == (
+        "ohwx, medium shot, soft studio lighting, standing facing camera, black leather jacket"
+    )
+    assert results[0].caption.count("ohwx") == 1
+
+
+def test_add_drops_phrases_the_caption_already_says(monkeypatch):
+    samples = [_sample("s1", "/data/a.png", caption="ohwx, medium shot, standing facing camera")]
+    reply = _subject_reply(
+        shot="Medium shot", pose="standing facing camera", clothing="red coat",
+        background="", lighting="",
+    )
+
+    _, results = _run(monkeypatch, samples, [_caption_event("/data/a.png", reply)], "add")
+
+    assert results[0].caption == "ohwx, medium shot, standing facing camera, red coat"
+
+
+def test_add_with_nothing_new_leaves_the_caption_alone(monkeypatch):
+    samples = [_sample("s1", "/data/a.png", caption="ohwx, medium shot")]
+    reply = _subject_reply(
+        shot="medium shot", pose="", clothing="", background="", lighting="",
+    )
+
+    _, results = _run(monkeypatch, samples, [_caption_event("/data/a.png", reply)], "add")
+
+    assert [r.kind for r in results] == ["unchanged"]
+    assert results[0].sample_id == "s1"
+
+
+def test_add_on_an_image_with_no_caption_writes_one_from_scratch(monkeypatch):
+    samples = [_sample("s1", "/data/a.png", caption="ohwx")]
+
+    runner, results = _run(
+        monkeypatch, samples, [_caption_event("/data/a.png", _subject_reply())], "add"
+    )
+
+    assert runner.calls[0]["instructions"] is None
+    assert results[0].caption.startswith("ohwx, medium shot")
+
+
+def test_revise_still_replaces_with_the_models_corrected_caption(monkeypatch):
+    samples = [_sample("s1", "/data/a.png", caption="ohwx, a blue coat")]
+
+    runner, results = _run(
+        monkeypatch, samples, [_caption_event("/data/a.png", _subject_reply())], "revise"
+    )
+
+    assert "a blue coat" in runner.calls[0]["instructions"]["/data/a.png"]
+    assert results[0].caption.startswith("ohwx, medium shot")
+
+
+def test_history_source_tells_the_three_methods_apart():
+    assert recaption_service.HISTORY_SOURCE == {
+        "scratch": "recaption", "add": "recaption_add", "revise": "revise",
+    }
+
+
+def test_merge_addition_keeps_new_phrases_in_order_and_skips_repeats():
+    merged = recaption_service.merge_addition(
+        "medium shot, red coat", "Red coat, plain background, plain background, soft light."
+    )
+
+    assert merged == "plain background, soft light"
+    assert recaption_service.merge_addition("a, b", "A, B") == ""

@@ -17,7 +17,7 @@ import streamlit.components.v1 as components
 from pydantic import ValidationError
 
 import state
-from components import image_zoom
+from components import gpu_panel, image_zoom
 from feature_pipeline.application import dataset_service, export_service, training_service
 from feature_pipeline.domain import cost, naming, run_health, run_verdict
 from feature_pipeline.domain.curation_report import Tier, WeightProfile, tier_counts
@@ -143,11 +143,19 @@ def _sync_fields_to_json(run_id: str, target_model: str = "krea2") -> None:
     st.session_state[f"train_launch_json_error_{run_id}_{target_model}"] = None
 
 
-def _sync_json_to_fields(run_id: str, target_model: str = "krea2") -> None:
+def _sync_json_to_fields(run_id: str, target_model: str, widget_key: str) -> None:
     """on_change callback for the JSON textarea: parse, validate, merge, and force
     the field widgets to remount with the result — or leave everything untouched
-    and surface an error if the pasted text doesn't parse/validate."""
-    raw = st.session_state[_json_key(run_id, target_model)]
+    and surface an error if the pasted text doesn't parse/validate.
+
+    `widget_key` is the key the textarea was *rendered* with. It cannot be recomputed
+    here: when a field widget changes in the same interaction, its callback runs first
+    and bumps the JSON version, so `_json_key()` would name a textarea that has not
+    been rendered yet and the lookup would raise KeyError. A key that is gone means
+    the widget was already remounted, so there is nothing to merge."""
+    if widget_key not in st.session_state:
+        return
+    raw = st.session_state[widget_key]
     error_key = f"train_launch_json_error_{run_id}_{target_model}"
     try:
         overrides = json.loads(raw)
@@ -155,7 +163,7 @@ def _sync_json_to_fields(run_id: str, target_model: str = "krea2") -> None:
             raise ValueError("Blueprint must be a JSON object of field: value pairs.")
         config = _launch_config_state(run_id, target_model)
         new_config, extra_keys = training_service.merge_training_config_overrides(
-            config, overrides
+            config, overrides, target_model
         )
     except (json.JSONDecodeError, ValueError, ValidationError) as exc:
         st.session_state[error_key] = f"Invalid JSON blueprint: {exc}"
@@ -414,6 +422,7 @@ def render() -> None:
     active = state.active_training_run()
 
     _render_status_strip(train_runs, active)
+    gpu_panel.render(hub_pids=[active.pid] if active is not None else [])
     mode = _render_mode_selector(run, active)
 
     # The Monitor is resolved before the launch preconditions: an unavailable runtime, a
@@ -675,30 +684,41 @@ def _render_new_run_form(
 
     arch_options = ["Krea 2 (Image DiT)", "LTX 2.3 (Spatio-Temporal DiT)"]
     with st.container(horizontal=True, vertical_alignment="center"):
+        # No default, on purpose: a pre-selected model is what let a Krea 2 run start
+        # when LTX 2.3 was meant. With `required=True` and no default the control starts
+        # empty and, once something is picked, cannot be cleared again.
         model_choice = st.segmented_control(
             "Base Model Architecture",
             arch_options,
-            default=arch_options[0],
+            default=None,
             required=True,
             format_func=lambda option: option.split(" (")[0],
             key=f"arch_choice_{run.run_id}",
             help="Selecciona el modelo base para el entrenamiento LoRA.",
             label_visibility="collapsed",
         )
-        is_ltx = bool(model_choice and "LTX 2.3" in model_choice)
-        target_model: training_service.ModelArch = "ltx23" if is_ltx else "krea2"
-        # Status check of local model weights in training_runtime or custom path.
-        # One badge when all is well; the full explanation only when something is missing.
-        model_status = check_model_status(target_model)
-        if model_status.is_ready:
-            st.badge(
-                f"{target_model.upper()} listo · {model_status.disk_size_gb:.1f} GB",
-                icon=":material/check_circle:",
-                color="green",
-                help=str(model_status.model_dir),
-            )
+        if model_choice is None:
+            st.caption(":material/arrow_back: Elige la arquitectura base para continuar.")
         else:
-            st.badge(f"{target_model.upper()} no encontrado", icon=":material/warning:", color="orange")
+            is_ltx = "LTX 2.3" in model_choice
+            target_model: training_service.ModelArch = "ltx23" if is_ltx else "krea2"
+            # Status check of local model weights in training_runtime or custom path.
+            # One badge when all is well; the full explanation only when something is missing.
+            model_status = check_model_status(target_model)
+            if model_status.is_ready:
+                st.badge(
+                    f"{target_model.upper()} listo · {model_status.disk_size_gb:.1f} GB",
+                    icon=":material/check_circle:",
+                    color="green",
+                    help=str(model_status.model_dir),
+                )
+            else:
+                st.badge(f"{target_model.upper()} no encontrado", icon=":material/warning:", color="orange")
+
+    if model_choice is None:
+        # Nothing below makes sense for a model that has not been chosen, and the launch
+        # button must not exist until it has.
+        return
 
     if not model_status.is_ready:
         st.warning(
@@ -1275,12 +1295,13 @@ def _render_new_run_form(
                 )
 
     with json_tab:
+        json_widget_key = _json_key(run.run_id, target_model)
         st.text_area(
             "Hyperparameter blueprint (JSON)",
             value=json.dumps(config, indent=2),
-            key=_json_key(run.run_id, target_model),
+            key=json_widget_key,
             height=320,
-            on_change=_sync_json_to_fields, args=(run.run_id, target_model),
+            on_change=_sync_json_to_fields, args=(run.run_id, target_model, json_widget_key),
         )
         error = st.session_state.get(f"train_launch_json_error_{run.run_id}_{target_model}")
         if error:

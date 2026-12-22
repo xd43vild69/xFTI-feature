@@ -219,3 +219,37 @@ def test_download_on_failure_off_leaves_the_partial_result_on_the_pod(tmp_path):
     result, client, _, _ = _run(tmp_path, behavior, safety={"download_on_failure": False})
     assert result.outcome == "failed" and result.received is None and behavior.downloads == 0
     assert client.pods == {} and any("download_on_failure" in n for n in result.notes)
+
+
+def _files_left(session):
+    return sorted(p.relative_to(session.root).as_posix() for p in session.root.rglob("*") if p.is_file())
+
+
+def test_after_a_good_run_the_pod_holds_nothing_of_the_dataset_or_the_result(tmp_path):
+    result, _, sessions, _ = _run(tmp_path)
+    assert result.ok
+    session = sessions.sessions[0]
+    assert session.commands[-1].startswith("rm -rf ")
+    assert _files_left(session) == []
+
+
+def test_a_result_that_did_not_arrive_keeps_its_sealed_copy_on_the_pod(tmp_path):
+    result, _, sessions, _ = _run(tmp_path, Behavior(download_fails_for=99))
+    assert result.outcome == "pod_kept"
+    left = _files_left(sessions.sessions[0])
+    assert "workspace/sealed/result.age" in left
+    assert not any(p.startswith(("workspace/in/", "workspace/out/", "workspace/cache/", "shm/")) for p in left)
+
+
+def test_a_pod_that_cannot_be_cleaned_is_reported(tmp_path):
+    result, _, _, _ = _run(tmp_path, Behavior(cleanup_exit=1))
+    assert result.ok
+    assert any("could not be cleaned" in n for n in result.notes)
+
+
+def test_the_map_back_to_the_original_names_stays_here_and_private(tmp_path):
+    result, _, sessions, cfg = _run(tmp_path)
+    names = Path(cfg.output.dir) / "t-001.names.json"
+    assert json.loads(names.read_text()) == {"00001.png": "a.png", "00001.txt": "a.txt"}
+    assert oct(names.stat().st_mode & 0o777) == "0o600"
+    assert "a.png" not in sessions.sessions[0].stdin_seen[0]

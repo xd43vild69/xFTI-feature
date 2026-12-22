@@ -19,6 +19,7 @@ from feature_pipeline.infrastructure.remote_package import (
     package_dataset,
 )
 from feature_pipeline.pod.entrypoint import Envelope, PodPaths, WorkerResult, run_job
+from tests.fake_images import png_bytes
 
 HF_TOKEN = "hf_LOOPBACKTOKEN000000000000"
 
@@ -73,7 +74,7 @@ def _fake_runner(script, settings, env_name, run_dir, log_path, seconds_left):
 def test_dataset_goes_up_and_the_lora_comes_back_and_nothing_else(tmp_path, cipher, capsys):
     data = tmp_path / "data"
     data.mkdir()
-    (data / "a.png").write_bytes(b"SECRET-PIXELS-A")
+    (data / "a.png").write_bytes(png_bytes(metadata=b"SECRET-GPS-A"))
     (data / "a.txt").write_text("SECRET CAPTION A")
 
     run_recipient, run_identity, _ = cipher.keypair(tmp_path, "run")

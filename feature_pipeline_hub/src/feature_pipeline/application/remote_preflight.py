@@ -14,12 +14,22 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from feature_pipeline.application.training_service import LTX23TrainingConfig
+from feature_pipeline.application.training_service import LTX23TrainingConfig, TrainingConfig
 from feature_pipeline.domain.preflight import Check, PreflightReport, fail, ok, warn
 from feature_pipeline.domain.remote_config import RemoteRunConfig, find_secrets
 from feature_pipeline.infrastructure import remote_checks as rc
 
 SMOKE_MAX_STEPS = 200
+_MODEL_LABEL = {"ltx23": "LTX 2.3", "krea2": "Krea 2"}
+# The flags that exist only to fit the local 12 GB card, per trainer. Each defaults to True.
+_LOW_VRAM_FLAGS = {"ltx23": ("low_vram_12gb", "activation_offload"), "krea2": ("activation_offload",)}
+
+
+def training_config(config: RemoteRunConfig) -> LTX23TrainingConfig | TrainingConfig:
+    """The [training] table, validated against the run's model's own config class."""
+    if config.run.model == "krea2":
+        return TrainingConfig.model_validate(config.training)
+    return LTX23TrainingConfig.model_validate(config.training)
 
 
 class ConfigLoadError(Exception):
@@ -50,17 +60,26 @@ def load_config(path: Path) -> RemoteRunConfig:
 
 
 def check_training(config: RemoteRunConfig) -> list[Check]:
-    """The [training] table must be a valid LTX 2.3 config, and fit the remote GPU."""
+    """The [training] table must be a valid config for the run's model, and fit the remote GPU."""
+    label = _MODEL_LABEL[config.run.model]
     try:
-        training = LTX23TrainingConfig.model_validate(config.training)
+        training = training_config(config)
     except ValidationError as e:
         problems = "; ".join(f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}" for err in e.errors())
-        return [fail("training.config", "config", f"[training] is not a valid LTX 2.3 config: {problems}")]
+        return [fail("training.config", "config", f"[training] is not a valid {label} config: {problems}")]
 
-    out = [ok("training.config", "config", "[training] is a valid LTX 2.3 config")]
+    # Both config classes ignore keys they do not know, so a key meant for the other trainer (or a
+    # typo) would be dropped without a word and the run would train on the default instead.
+    known = set(type(training).model_fields)
+    unknown = sorted(set(config.training) - known)
+    if unknown:
+        return [fail("training.config", "config",
+                     f"[training] has keys a {label} run does not use: {', '.join(unknown)}",
+                     "remove them, or check run.model")]
+    out = [ok("training.config", "config", f"[training] is a valid {label} config")]
     if not config.safety.allow_low_vram_flags:
-        # Both default to True (they exist for the 12 GB card), so an omitted key fails too.
-        flags = [n for n in ("low_vram_12gb", "activation_offload") if getattr(training, n)]
+        # They default to True (they exist for the 12 GB card), so an omitted key fails too.
+        flags = [n for n in _LOW_VRAM_FLAGS[config.run.model] if getattr(training, n)]
         if flags:
             out.append(fail("training.vram_flags", "config",
                             f"{', '.join(flags)} is on; those are for the local 12 GB card",
@@ -94,7 +113,7 @@ def check_resume(config: RemoteRunConfig) -> list[Check]:
     try:
         step = int((root / "current_step.txt").read_text(encoding="utf-8").strip())
         saved_rank = int(json.loads((root / "resume_checkpoint/adapter_config.json").read_text(encoding="utf-8"))["r"])
-        training = LTX23TrainingConfig.model_validate(config.training)
+        training = training_config(config)
     except (ValueError, KeyError, TypeError, ValidationError) as e:
         return [fail("resume.read", "config", f"the resume state cannot be read ({type(e).__name__})")]
     out: list[Check] = []

@@ -5,9 +5,8 @@
 # (see docs/REMOTE_TRAINING.md) and passed to bootstrap.sh as XFTI_TORCH_SPEC /
 # XFTI_TORCH_INDEX. Leave them empty to keep the ones the base image ships.
 #
-# For hash-checked installs, generate requirements.lock next to this file once the torch
-# decision is made; bootstrap.sh uses it in preference to this file:
-#   uv pip compile pod_runtime/requirements.txt --generate-hashes -o pod_runtime/requirements.lock
+# bootstrap.sh installs requirements.lock (hash-checked) in preference to this file. After editing
+# this one, regenerate the lock with the command at the top of requirements.lock.
 accelerate==1.14.0
 bitsandbytes==0.49.2
 diffusers==0.39.0

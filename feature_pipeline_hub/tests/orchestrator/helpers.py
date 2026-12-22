@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import shlex
 import shutil
 import struct
 from contextlib import contextmanager
@@ -15,6 +16,7 @@ from feature_pipeline.orchestrator.interfaces import Pod, PodSpec
 from feature_pipeline.orchestrator.run import Deps
 from feature_pipeline.pod.entrypoint import Envelope, PodPaths, WorkerResult, run_job
 from feature_pipeline.pod.network_probe import ProbeReport
+from tests.fake_images import png_bytes
 
 RECIPIENT = "age1" + "q" * 58
 RUN_IDENTITY = "# public key: age1plain\nAGE-SECRET-KEY-1RUNIDENTITYSECRET\n"
@@ -42,7 +44,7 @@ def safetensors_bytes(payload: bytes = b"\x01" * 16) -> bytes:
 def make_config(tmp: Path, stop_after: str = "full", **runpod) -> RemoteRunConfig:
     data = tmp / "data"
     data.mkdir(exist_ok=True)
-    (data / "a.png").write_bytes(b"SECRET-PIXELS")
+    (data / "a.png").write_bytes(png_bytes(metadata=b"SECRET-GPS"))
     (data / "a.txt").write_text("SECRET CAPTION")
     out = tmp / "out"
     out.mkdir(exist_ok=True)
@@ -149,6 +151,27 @@ class FakeSession:
             return self.b.bootstrap_exit
         if "feature_pipeline.pod.entrypoint" in command:
             return self._entrypoint(stdin_text or "", emit)
+        if command.startswith("rm -rf "):
+            return self._cleanup(shlex.split(command)[2:])
+        return 0
+
+    def _cleanup(self, targets):
+        """Runs the real cleanup command against this fake pod's folders."""
+        if self.b.cleanup_exit:
+            return self.b.cleanup_exit
+        for target in targets:
+            if target == "/tmp/xfti.tar":
+                local = self.root / "xfti.tar"
+            elif target == "/dev/shm/xfti":
+                local = self.paths.shm
+            elif target.startswith("/workspace/"):
+                local = self.paths.workdir / target.removeprefix("/workspace/")
+            else:
+                raise AssertionError(f"cleanup reached outside the run's folders: {target}")
+            if local.is_dir():
+                shutil.rmtree(local)
+            else:
+                local.unlink(missing_ok=True)
         return 0
 
     def _entrypoint(self, stdin_text, emit):
@@ -199,6 +222,7 @@ class Behavior:
         self.bundle_mismatch = False
         self.upload_error = False
         self.download_fails_for = 0  # fail the first N download calls
+        self.cleanup_exit = 0
         self.corrupt_download = False
         self.downloads = 0
         self.__dict__.update(kw)

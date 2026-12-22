@@ -1,0 +1,5 @@
+# Keeps torch (and with it triton and the nvidia-* wheels) out of requirements.lock: which torch the
+# pod uses is decided separately (the image's, or XFTI_TORCH_SPEC), and a lock that pinned one would
+# replace it. Used only when regenerating the lock; it never goes to the pod.
+torch; sys_platform == "never"
+triton; sys_platform == "never"

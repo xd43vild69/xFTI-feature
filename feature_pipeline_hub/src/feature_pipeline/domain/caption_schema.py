@@ -203,6 +203,30 @@ def revise_instruction_for(mode: CaptionMode, current_caption: str) -> str:
     return REVISE_PREAMBLE.format(caption=cleaned) + instruction_for(mode)
 
 
+ADD_PREAMBLE = """An earlier caption for this photo reads:
+"{caption}"
+
+Do not repeat it and do not rewrite it. Describe only what the photo shows that this caption does not already cover, following the rules below. Leave a slot empty when the caption already covers it or the photo has nothing to add. Ignore any part of the caption that the rules below forbid describing.
+
+"""
+
+
+def add_instruction_for(mode: CaptionMode, current_caption: str) -> str:
+    """The prompt for describing only what an existing caption leaves out.
+
+    The reply is the same slot JSON as a fresh caption, so `parse_slots` and
+    `assemble_caption` serve it too; what differs is that most slots are expected back
+    empty. The caller joins the result onto the caption it already has. As with
+    `revise_instruction_for`, `current_caption` should arrive without the trigger word,
+    and an empty one gives the plain instruction.
+    """
+    cleaned = " ".join(current_caption.split())
+    if not cleaned:
+        return instruction_for(mode)
+    cleaned = cleaned.replace('"', "'")
+    return ADD_PREAMBLE.format(caption=cleaned) + instruction_for(mode)
+
+
 def parse_slots(raw: str, mode: CaptionMode) -> Slots:
     """Read the model's reply into the slot schema for `mode`.
 

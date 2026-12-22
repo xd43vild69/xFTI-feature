@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from feature_pipeline.application.remote_init import InitAborted, derive_recipient, run_init
+from feature_pipeline.application.remote_init import REMOTE_TRAINING, InitAborted, derive_recipient, run_init
 from feature_pipeline.application.remote_preflight import load_config
 from feature_pipeline.cli.remote import main
 
@@ -58,7 +58,7 @@ def test_init_writes_a_config_that_loads_and_holds_no_secret(tmp_path):
     run_init(Script(_answers(tmp_path)), target, which=lambda _: "/x", run=fake_run, advanced=True)
     config = load_config(target)  # also proves the writer and the reader agree
     assert config.runpod.max_runtime_hours == 3.0
-    assert config.training == {"total_steps": 50, "low_vram_12gb": False, "activation_offload": False}
+    assert config.training == {"total_steps": 50, **REMOTE_TRAINING}
     assert "AGE-SECRET-KEY" not in target.read_text()
     assert oct(target.stat().st_mode & 0o777) == "0o600"
 
@@ -167,7 +167,7 @@ def test_full_asks_for_a_real_run_with_the_bigger_disk_and_no_early_stop(tmp_pat
     cfg = run_init(Script([]), tmp_path / "r.toml", which=lambda _: "/x", run=fake_run,
                    defaults_path=defaults, full=True, now=FIXED, ssh_fallbacks=())
     assert (cfg.run.mode, cfg.run.stop_after, cfg.runpod.container_disk_gb) == ("full", "full", 200)
-    assert cfg.training["total_steps"] == 2000 and cfg.runpod.max_price_per_hour == 1.5
+    assert cfg.training["total_steps"] == 2500 and cfg.runpod.max_price_per_hour == 1.5
 
 
 def test_the_first_time_it_asks_only_for_the_folders_and_remembers_them(tmp_path):

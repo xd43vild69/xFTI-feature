@@ -4,7 +4,8 @@ Standard library only (plus `huggingface_hub`, imported lazily by the default do
 so the pod carries a handful of files and not the app. Secrets arrive as ONE JSON line on
 stdin, never in argv, environment variables or the image, and the HF token is never
 written to disk. The one thing that must exist as a file is the run's age identity, and it
-is placed in /dev/shm (RAM) and removed first thing in cleanup.
+is placed in /dev/shm (RAM) and removed as soon as the dataset is decrypted. The decrypted
+images go once the pre-cache has read them; only the cache stays for training.
 
 Whatever happens, the last steps run: seal what exists to the user's public key, then wipe.
 A run that fails or hits the deadline still hands back its last checkpoint and its logs.
@@ -32,6 +33,7 @@ from feature_pipeline.infrastructure.remote_output import SealedOutput, seal_out
 from feature_pipeline.infrastructure.remote_package import (
     Decryptor,
     Encryptor,
+    CURATION_FILES,
     PackageError,
     age_decrypt,
     age_encrypt,
@@ -40,10 +42,16 @@ from feature_pipeline.infrastructure.remote_package import (
 )
 from feature_pipeline.pod.checkpoint_ship import CheckpointShipper
 from feature_pipeline.pod.env_report import evaluate, gather_env
-from feature_pipeline.pod.model_plan import Download, precache_downloads, train_downloads
+from feature_pipeline.pod.model_plan import Download, plan
 from feature_pipeline.pod.network_probe import ProbeError, ProbeReport, run_probe
 
 EXIT_OK, EXIT_FAILED, EXIT_BAD_INPUT, EXIT_DEADLINE, EXIT_SLOW_NETWORK, EXIT_BAD_ENV = 0, 1, 2, 3, 4, 5
+# (pre-cache worker, train worker) per model, relative to workers/. A job without "model" predates
+# Krea 2 on the pod, so it is LTX.
+WORKERS = {
+    "ltx23": ("precache_ltx23_worker.py", "train_ltx23_worker.py"),
+    "krea2": ("precache_worker.py", "train_worker.py"),
+}
 INTERRUPT_GRACE_SECONDS = 180  # the trainer checkpoints on SIGINT; give it time to write
 POLL_SECONDS = 2.0
 
@@ -138,6 +146,8 @@ def read_envelope(stream: TextIO) -> Envelope:
     for key in ("run_name", "recipient", "dataset_digest", "max_runtime_hours", "hf_repos", "precache", "train"):
         if key not in job:
             raise BadInput(f"job is missing '{key}'")
+    if job.get("model", "ltx23") not in WORKERS:
+        raise BadInput("job names an unknown model")
     return Envelope(identity, token, job)
 
 
@@ -215,7 +225,46 @@ def _clear_previous_run(paths: PodPaths) -> None:
 def _wipe(paths: PodPaths) -> None:
     # Identity first: it is the only key to the dataset archive still on disk.
     paths.identity.unlink(missing_ok=True)
+    # The cache is not harmless leftovers: VAE latents decode back into the training images.
     for d in (paths.dataset, paths.cache):
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _wipe_dataset_after_precache(paths: PodPaths, keep: tuple[str, ...]) -> None:
+    """Remove the decrypted dataset, except the named files at its root (which hold no pixels)."""
+    if not keep:
+        shutil.rmtree(paths.dataset, ignore_errors=True)
+        return
+    if not paths.dataset.is_dir():
+        return
+    for child in paths.dataset.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+        elif child.name not in keep:
+            child.unlink(missing_ok=True)
+
+
+def _forget_key(paths: PodPaths) -> None:
+    """The run's key and the archives only it opens. `_wipe` repeats the key's removal in case a
+    phase failed before this point."""
+    paths.identity.unlink(missing_ok=True)
+    paths.archive.unlink(missing_ok=True)
+    paths.resume.unlink(missing_ok=True)
+    _emit("key_wiped")
+
+
+def _holds_files(folder: Path) -> bool:
+    return folder.is_dir() and any(p.is_file() for p in folder.rglob("*"))
+
+
+def _wipe_plaintext_outputs(paths: PodPaths) -> None:
+    """Once sealed, the readable copies go: the LoRA (it reproduces the person), its checkpoints,
+    the logs and the settings. Only the sealed files stay, for the orchestrator to download.
+
+    Never called when sealing failed: then `out/` holds the only copy of the work, and the pod is
+    still the user's to rescue it from (the orchestrator cleans or destroys it afterwards).
+    """
+    for d in (paths.out, paths.runs, paths.workdir / "in"):
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -283,13 +332,18 @@ def run_job(
                 raise PackageError("the resume state is not the one that was sent")
             _emit("resume", step=resume.get("step"), files=len(state["files"]))  # type: ignore[arg-type]
 
-        repos = job["hf_repos"]
+        # Everything encrypted to the run's key is open now: the key has nothing left to do, so it
+        # goes before the hours of download and training rather than at the end.
+        _forget_key(paths)
+
+        model = str(job.get("model", "ltx23"))
+        precache_worker, train_worker = WORKERS[model]
         stop_after = job.get("stop_after", "full")
-        stage1 = precache_downloads(repos["base"], repos["nf4"])
+        stage1, stage2 = plan(model, job["hf_repos"])
         # Present in the job only when the user set a minimum; absent means "do not probe".
         if "min_download_mbps" in job:
             phase("probe")
-            probe = prober(stage1 if stop_after == "precache" else stage1 + train_downloads(repos["base"], repos["nf4"]),
+            probe = prober(stage1 if stop_after == "precache" else stage1 + stage2,
                            env.hf_token,
                            float(job["min_download_mbps"]), float(job.get("max_download_fraction", 0.5)), left())
             _emit("probe", mbps=round(probe.mbps, 1), total_gb=round(probe.total_bytes / 1e9, 1),
@@ -304,11 +358,16 @@ def run_job(
 
         shared = {"model_id": str(paths.model), "dataset_path": str(paths.dataset), "cache_dir": str(paths.cache)}
         phase("precache")
-        r = runner(workers_dir / "precache_ltx23_worker.py", {**job["precache"], **shared},
+        r = runner(workers_dir / precache_worker, {**job["precache"], **shared},
                    "PRECACHE_SETTINGS_PATH", paths.runs / "precache", paths.out / "precache.log", left())
         if r.timed_out or r.exit_code != 0:
             outcome["timed_out"] = r.timed_out
             raise _PhaseFailed("precache", r)
+        # Both trainers read only the cache, never the images: keeping them through the download and
+        # the training would only leave them exposed for longer. Krea 2's also reads its per-image
+        # loss weights from the dataset folder (krea2.curation.load_weights), so those files stay.
+        _wipe_dataset_after_precache(paths, keep=CURATION_FILES if model == "krea2" else ())
+        _emit("dataset_wiped")
 
         if stop_after == "precache":
             # A validation run: network, environment and encryption are proven; nothing trains.
@@ -318,7 +377,7 @@ def run_job(
             return code
 
         phase("download-train")
-        for item in train_downloads(repos["base"], repos["nf4"]):
+        for item in stage2:
             downloader(item, paths.model, env.hf_token)
 
         phase("train")
@@ -327,7 +386,7 @@ def run_job(
             shipper = CheckpointShipper(paths.out, paths.sealed, job["recipient"], _emit, encryptor=encryptor)
             shipper.start()
         try:
-            r = runner(workers_dir / "train_ltx23_worker.py", {**job["train"], **shared, "output_dir": str(paths.out)},
+            r = runner(workers_dir / train_worker, {**job["train"], **shared, "output_dir": str(paths.out)},
                        "TRAIN_SETTINGS_PATH", paths.runs / "train", paths.out / "train.log", left())
         finally:
             if shipper is not None:
@@ -346,13 +405,18 @@ def run_job(
         code = EXIT_FAILED
     finally:
         sealed = None
+        resume_ok = True
         try:
             sealed = _seal(env, paths, partial=not outcome["ok"] or bool(outcome["stopped_early"]), encryptor=encryptor)
             if job.get("keep_resume_state"):
-                _seal_resume(env, paths, encryptor)
+                resume_ok = _seal_resume(env, paths, encryptor)
         finally:
             # Whatever sealing did, the key and the decrypted data go: this must not depend on it.
             _wipe(paths)
+            if (sealed is not None and resume_ok) or not _holds_files(paths.out):
+                _wipe_plaintext_outputs(paths)
+            else:
+                _emit("plaintext_kept", reason="sealing failed: the outputs stay unencrypted on the pod")
         outcome.update(phase="done", exit_code=code, sealed=sealed.file if sealed else None)
         _write_status(paths, outcome)
         _emit("done", exit_code=code, sealed=bool(sealed))
@@ -407,16 +471,20 @@ def _seal(env: Envelope, paths: PodPaths, *, partial: bool, encryptor: Encryptor
     return report
 
 
-def _seal_resume(env: Envelope, paths: PodPaths, encryptor: Encryptor) -> None:
-    """A second, separate file: a result that downloads fine must not wait on the larger resume state."""
+def _seal_resume(env: Envelope, paths: PodPaths, encryptor: Encryptor) -> bool:
+    """A second, separate file: a result that downloads fine must not wait on the larger resume state.
+
+    False only when there was state to seal and sealing it failed: it then exists nowhere else.
+    """
     paths.sealed.mkdir(parents=True, exist_ok=True)
     try:
         report = seal_resume_state(paths.out, env.job["recipient"], paths.sealed / "resume.age", encryptor=encryptor)
     except (PackageError, OSError) as e:
         _emit("resume_seal_failed", reason=type(e).__name__)
-        return
+        return False
     if report is not None:
         _emit("resume_sealed", report=json.loads(report.to_json()))
+    return True
 
 
 def main() -> int:

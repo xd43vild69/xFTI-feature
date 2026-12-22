@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from feature_pipeline.infrastructure.remote_output import SealedOutput, receive_output
-from feature_pipeline.infrastructure.remote_package import package_dataset
+from feature_pipeline.infrastructure.remote_package import PackageError, package_dataset
 from feature_pipeline.pod.entrypoint import (
     EXIT_BAD_INPUT,
     BadInput,
@@ -17,6 +17,7 @@ from feature_pipeline.pod.entrypoint import (
     read_envelope,
     run_job,
 )
+from tests.fake_images import png_bytes
 
 IDENTITY = "# public key: age1x\nAGE-SECRET-KEY-1TOPSECRETIDENTITY\n"
 TOKEN = "hf_TOPSECRETTOKEN0000000000"
@@ -37,7 +38,7 @@ def plain_decrypt(identity_path, archive):
 def _setup(tmp_path: Path, digest=None):
     src = tmp_path / "src"
     src.mkdir()
-    (src / "a.png").write_bytes(b"PIX")
+    (src / "a.png").write_bytes(png_bytes())
     (src / "a.txt").write_text("caption")
     paths = PodPaths(tmp_path / "work", tmp_path / "shm")
     (paths.workdir / "in").mkdir(parents=True)
@@ -377,3 +378,85 @@ def test_a_run_on_a_reused_pod_starts_from_an_empty_output_folder(tmp_path):
     report = SealedOutput.from_json((paths.sealed / "report.json").read_text())
     got = receive_output(paths.sealed / "result.age", report, tmp_path / "id", tmp_path / "local", decryptor=plain_decrypt)
     assert "LTX23_old_FINAL.safetensors" not in got.files and "lora_step_50.safetensors" in got.files
+
+
+def test_once_sealed_the_readable_outputs_leave_the_pod(tmp_path):
+    env, paths = _setup(tmp_path)
+    assert _go(env, paths, Recorder()) == 0
+    for gone in (paths.out, paths.runs, paths.workdir / "in", paths.cache, paths.dataset):
+        assert not gone.exists()
+    assert (paths.sealed / "result.age").is_file()
+
+
+def test_outputs_that_could_not_be_sealed_stay_as_the_only_copy_and_say_so(tmp_path, capsys):
+    env, paths = _setup(tmp_path)
+
+    @contextmanager
+    def failing_encryptor(recipient, out_path):
+        raise PackageError("age failed")
+        yield  # pragma: no cover
+
+    run_job(env, paths, Path("/opt/workers"), downloader=Recorder().download, runner=Recorder().run,
+            encryptor=failing_encryptor, decryptor=plain_decrypt)
+    assert (paths.out / "lora_step_50.safetensors").is_file()
+    assert not paths.identity.exists() and not paths.dataset.exists() and not paths.cache.exists()
+    assert '"event": "plaintext_kept"' in capsys.readouterr().out
+
+
+def test_the_key_and_the_images_are_gone_before_training_starts(tmp_path, capsys):
+    env, paths = _setup(tmp_path)
+    seen = {}
+
+    class Watcher(Recorder):
+        def run(self, script, settings, env_name, run_dir, log_path, seconds_left):
+            seen[script.name] = {"key": paths.identity.exists(), "images": paths.dataset.exists(),
+                                 "archive": paths.archive.exists()}
+            return super().run(script, settings, env_name, run_dir, log_path, seconds_left)
+
+    assert _go(env, paths, Watcher()) == 0
+    # The pre-cache still reads the images; the key and the archive are already gone by then.
+    assert seen["precache_ltx23_worker.py"] == {"key": False, "images": True, "archive": False}
+    assert seen["train_ltx23_worker.py"] == {"key": False, "images": False, "archive": False}
+    printed = capsys.readouterr().out
+    assert '"event": "key_wiped"' in printed and '"event": "dataset_wiped"' in printed
+
+
+def test_a_krea2_job_runs_the_krea2_workers_and_keeps_only_the_curation_files(tmp_path):
+    from feature_pipeline.infrastructure.remote_package import CURATION_REPORT
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.png").write_bytes(png_bytes())
+    (src / "a.txt").write_text("caption")
+    (src / CURATION_REPORT).write_text(json.dumps({"images": {"a": {"score": 1.0, "file": "a.png"}}}))
+    paths = PodPaths(tmp_path / "work", tmp_path / "shm")
+    (paths.workdir / "in").mkdir(parents=True)
+    pkg = package_dataset(src, [], "age1x", paths.archive, encryptor=plain_encrypt, include_curation=True)
+    env = Envelope(IDENTITY, TOKEN, {
+        "run_name": "t-001", "model": "krea2", "recipient": "age1user", "dataset_digest": pkg.manifest_digest,
+        "max_runtime_hours": 4, "hf_repos": {"model": "org/krea"},
+        "precache": {"target_area": 1638400}, "train": {"total_steps": 50, "lr": 1e-4},
+    })
+    seen_at_train: list[str] = []
+
+    class KreaRecorder(Recorder):
+        def run(self, script, settings, env_name, run_dir, log_path, seconds_left):
+            if script.name == "train_worker.py":
+                seen_at_train.extend(sorted(p.name for p in Path(settings["dataset_path"]).iterdir()))
+            return super().run(script, settings, env_name, run_dir, log_path, seconds_left)
+
+    rec = KreaRecorder()
+    assert _go(env, paths, rec) == 0
+    assert [r[0] for r in rec.runs] == ["precache_worker.py", "train_worker.py"]
+    assert [(d.repo, d.allow) for d, _ in rec.downloads] == [("org/krea", None), ("org/krea", ["weights/*"])]
+    # The images are gone before training; the loss weights the trainer reads are not.
+    assert seen_at_train == [CURATION_REPORT]
+    assert not paths.dataset.exists()  # and everything goes once the run ends
+
+
+def test_an_unknown_model_is_bad_input():
+    job = {"run_name": "r", "recipient": "x", "dataset_digest": "d", "max_runtime_hours": 1,
+           "hf_repos": {}, "precache": {}, "train": {}, "model": "sdxl"}
+    line = json.dumps({"identity": IDENTITY, "hf_token": TOKEN, "job": job})
+    with pytest.raises(BadInput, match="unknown model"):
+        read_envelope(io.StringIO(line + "\n"))

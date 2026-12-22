@@ -6,6 +6,7 @@ removed when the user explicitly deletes them.
 
 import json
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -199,7 +200,7 @@ class CaptionChange:
 
     before: str
     after: str
-    source: str  # "recaption" | "revise" | "restore"
+    source: str  # "recaption" | "recaption_add" | "revise" | "restore"
     created_at: str
 
 
@@ -225,6 +226,28 @@ def list_caption_history(conn: sqlite3.Connection, sample_id: str) -> list[Capti
         (sample_id,),
     ).fetchall()
     return [CaptionChange(r[0], r[1], r[2], r[3]) for r in rows]
+
+
+def sample_ids_with_caption_history(
+    conn: sqlite3.Connection, sample_ids: Sequence[str]
+) -> set[str]:
+    """Which of `sample_ids` have at least one recorded caption change.
+
+    One query for the whole set, so a screen that needs to know how many images can be
+    undone does not open a history lookup per image on every rerun.
+    """
+    found: set[str] = set()
+    ids = list(sample_ids)
+    # SQLite caps bound parameters; stay well under the old 999 limit.
+    for start in range(0, len(ids), 500):
+        chunk = ids[start : start + 500]
+        marks = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            f"SELECT DISTINCT sample_id FROM caption_history WHERE sample_id IN ({marks})",
+            chunk,
+        ).fetchall()
+        found.update(r[0] for r in rows)
+    return found
 
 
 def update_sample_image(conn: sqlite3.Connection, sample: DatasetSample) -> None:

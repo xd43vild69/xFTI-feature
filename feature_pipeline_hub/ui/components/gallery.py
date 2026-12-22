@@ -12,38 +12,39 @@ import streamlit.components.v1 as components
 
 import state
 from components import image_zoom, recaption_panel
+from feature_pipeline.application import curation_flow as flow
 from feature_pipeline.application import quality_service as quality
 from feature_pipeline.domain.models import DatasetSample, IngestionRun
 
 # Each filter takes the sample and the concept's trigger word.
+# Each test takes (sample, trigger word, the run's normalization limit).
 FILTERS = {
-    "Active": lambda s, trigger: not s.is_excluded,
-    "All": lambda s, trigger: True,
-    "Duplicates": lambda s, trigger: s.is_duplicate and not s.is_excluded,
-    "Invalid": lambda s, trigger: not s.is_valid and not s.is_excluded,
-    "No caption": lambda s, trigger: not s.is_excluded
+    "Active": lambda s, trigger, side: not s.is_excluded,
+    "All": lambda s, trigger, side: True,
+    "Duplicates": lambda s, trigger, side: s.is_duplicate and not s.is_excluded,
+    "Invalid": lambda s, trigger, side: not s.is_valid and not s.is_excluded,
+    "No caption": lambda s, trigger, side: not s.is_excluded
     and quality.describes_nothing(s.caption, trigger),
     # The companion to the normalize dialog: pick this, select what it shows, resize.
-    "Oversized": lambda s, trigger: not s.is_excluded
-    and max(s.metrics.width, s.metrics.height) > state.MAX_TRAINING_SIDE,
-    "Excluded": lambda s, trigger: s.is_excluded,
+    "Oversized": lambda s, trigger, side: not s.is_excluded
+    and max(s.metrics.width, s.metrics.height) > side,
+    "Excluded": lambda s, trigger, side: s.is_excluded,
 }
 
 
 @st.dialog("Editar captions")
-def _render_caption_dialog(run: IngestionRun, visible: list[DatasetSample]) -> None:
+def _render_caption_dialog(run: IngestionRun, targets: list[DatasetSample]) -> None:
     """Batch caption edits: replace a word, or append one to the end.
 
-    Both halves share the scope selector, which is the part that used to be
-    missing — replacing always hit every image in the dataset, filter and
-    selection alike, without saying so.
+    The images it touches are the ones in the action bar's scope, stated here rather
+    than chosen here: a second selector inside the dialog is what let "all" and "the
+    ones I ticked" be confused.
     """
-    selected = state.selected_samples(run)
-    scopes = {
-        "Seleccionadas": selected,
-        "Filtro actual": visible,
-        "Todas": run.concept.samples,
-    }
+    if not targets:
+        st.warning("No hay imágenes en este alcance. Cambia el alcance o selecciona algunas.")
+        return
+
+    st.caption(f"{len(targets)} imagen(es) en el alcance.")
 
     mode = st.radio(
         "Acción",
@@ -55,23 +56,6 @@ def _render_caption_dialog(run: IngestionRun, visible: list[DatasetSample]) -> N
             "Añade una palabra al final, si no está ya.",
         ],
     )
-
-    scope = st.radio(
-        "Aplicar a",
-        list(scopes),
-        horizontal=True,
-        # Defaults to the selection when there is one, since that is the more
-        # deliberate choice; falls back to the whole dataset when there is not.
-        index=0 if selected else 2,
-        key=f"caption_scope_{run.run_id}",
-    )
-    targets = scopes[scope]
-
-    if not targets:
-        st.warning("No hay imágenes en este alcance. Selecciona algunas en la galería.")
-        return
-
-    st.caption(f"{len(targets)} imagen(es) en el alcance.")
 
     if mode == "Reemplazar":
         _render_replace_form(run, targets)
@@ -144,42 +128,48 @@ def _render_append_form(run: IngestionRun, targets: list[DatasetSample]) -> None
 
 
 @st.dialog("Normalizar resolución")
-def _render_normalize_dialog(run: IngestionRun, visible: list[DatasetSample]) -> None:
-    """Downscale oversized images to 1024px on the longest side.
+def _render_normalize_dialog(run: IngestionRun, scoped: list[DatasetSample]) -> None:
+    """Bring images to 1024 or 1280px on the longest side.
 
-    Same scope selector as the caption dialog, filtered down to the images that
-    actually exceed the limit: an image already within it is not offered, since
-    re-encoding it would cost quality and gain nothing.
+    Works on the action bar's scope, narrowed to the images the chosen limit changes: the
+    ones above it, and the ones a tighter earlier limit shrank (rebuilt from the original).
+    An image already at its best is not offered, since re-encoding it would cost quality
+    and gain nothing.
     """
+    side_key = state.normalize_side_key(run.run_id)
+    if st.session_state.get(side_key) not in state.NORMALIZE_SIDES:
+        st.session_state[side_key] = state.normalize_side(run)
+    side = st.segmented_control(
+        "Lado mayor",
+        list(state.NORMALIZE_SIDES),
+        required=True,
+        format_func=lambda v: f"{v}px",
+        key=side_key,
+        help="1024 es la base de Krea 2 en local. 1280 es lo máximo que produce el pre-caché de "
+        "Krea 2 (para entrenar a 1280², p. ej. en la 5090 remota).",
+    )
+    side = int(side or state.MAX_TRAINING_SIDE)
     st.write(
-        f"Reduce las imágenes cuyo lado mayor supera **{state.MAX_TRAINING_SIDE}px**, "
-        "conservando la proporción (filtro Lanczos, sin recortar). Los archivos "
-        "originales no se tocan: las copias van a la carpeta del dataset y las "
-        "imágenes pasan a apuntar ahí."
+        f"Lleva el lado mayor de las imágenes a **{side}px** como máximo, conservando la "
+        "proporción (filtro Lanczos, sin recortar). Los archivos originales no se tocan: "
+        "las copias van a la carpeta del dataset y las imágenes pasan a apuntar ahí."
     )
 
-    scopes = {
-        "Seleccionadas": state.selected_samples(run),
-        "Filtro actual": visible,
-        "Todas": run.concept.samples,
-    }
-    scope = st.radio(
-        "Aplicar a",
-        list(scopes),
-        horizontal=True,
-        index=0 if scopes["Seleccionadas"] else 2,
-        key=f"normalize_scope_{run.run_id}",
-    )
-
-    targets = state.oversized_samples(scopes[scope])
+    oversized = state.oversized_samples(scoped, side)
+    recoverable = state.recoverable_samples(scoped, side)
+    targets = oversized + recoverable
     if not targets:
-        st.info("No hay imágenes por encima del límite en este alcance.")
+        st.info("Ninguna imagen de este alcance cambia con este límite.")
         return
 
-    biggest = max(max(s.metrics.width, s.metrics.height) for s in targets)
-    st.caption(
-        f"{len(targets)} imagen(es) por encima del límite · lado mayor máximo: {biggest}px."
-    )
+    parts = []
+    if oversized:
+        biggest = max(max(s.metrics.width, s.metrics.height) for s in oversized)
+        parts.append(f"{len(oversized)} por encima de {side}px (lado mayor máximo: {biggest}px)")
+    if recoverable:
+        parts.append(f"{len(recoverable)} reducida(s) antes a menos de {side}px, que se rehacen "
+                     "desde el original")
+    st.caption(" · ".join(parts) + ".")
     with st.expander("Ver cuáles"):
         for sample in targets:
             st.caption(
@@ -194,11 +184,11 @@ def _render_normalize_dialog(run: IngestionRun, visible: list[DatasetSample]) ->
         key=f"btn_normalize_apply_{run.run_id}",
     ):
         with st.spinner("Redimensionando…"):
-            outcomes = state.normalize_samples(run, targets)
+            outcomes = state.normalize_samples(run, targets, side)
 
         failed = [o for o in outcomes if o.error]
         resized = len(outcomes) - len(failed)
-        message = f"{resized} imagen(es) normalizada(s) a {state.MAX_TRAINING_SIDE}px."
+        message = f"{resized} imagen(es) normalizada(s) a {side}px."
         if failed:
             message += f" {len(failed)} fallaron: " + "; ".join(
                 f"{o.filename} ({o.error})" for o in failed
@@ -266,8 +256,9 @@ _DROPZONE_CSS = """
 [class*="st-key-cardsel_"] { right: 0.4rem; }
 [class*="st-key-cardexc_"] { left: 0.4rem; }
 [class*="st-key-cardexc_"] button { min-height: 1.5rem; }
-/* Barra de selección: se queda fija arriba al desplazarse por el grid. */
-[class*="st-key-selbar_"] {
+/* Barra de acciones: se queda fija arriba al desplazarse por el grid. Su clave no
+   comparte prefijo con los botones de dentro, o el selector los alcanzaría a ellos. */
+[class*="st-key-actionbar_"] {
     position: sticky;
     top: 3.75rem;
     z-index: 100;
@@ -566,9 +557,17 @@ def render() -> None:
     )
 
     trigger = run.concept.trigger_word
-    counts = {name: sum(1 for s in run.concept.samples if test(s, trigger)) for name, test in FILTERS.items()}
+    side = state.normalize_side(run)
+    counts = {name: sum(1 for s in run.concept.samples if test(s, trigger, side)) for name, test in FILTERS.items()}
     hide_key = f"gallery_hide_text_{run.run_id}"
-    oversized = state.oversized_samples(run.concept.samples)
+    filter_key = f"gallery_filter_{run.run_id}"
+
+    # A filter asked for by the next-step banner or a status shortcut. It is applied here,
+    # before the filter widget exists, because Streamlit only lets a widget's key be
+    # written while that widget has not yet been created on this run.
+    requested = st.session_state.pop(_pending_filter_key(run.run_id), None)
+    if requested in FILTERS:
+        st.session_state[filter_key] = requested
 
     toolbar = st.container(horizontal=True, vertical_alignment="center")
     with toolbar:
@@ -579,15 +578,14 @@ def render() -> None:
             required=True,
             format_func=lambda name: f"{name} {counts[name]}",
             label_visibility="collapsed",
-            key=f"gallery_filter_{run.run_id}",
+            key=filter_key,
         )
 
-    samples = [s for s in run.concept.samples if FILTERS[chosen_filter](s, trigger)]
+    samples = [s for s in run.concept.samples if FILTERS[chosen_filter](s, trigger, side)]
 
-    # Everything below acts on how the grid looks or on what it contains — what acts
-    # on the *selection* lives in the selection bar. All of it must run before the
-    # grid: selecting all writes the checkboxes' session keys, which Streamlit only
-    # allows while those widgets do not yet exist on this run.
+    # How the grid looks lives here; what acts on the images lives in the action bar below.
+    # Both must run before the grid: selecting writes the checkboxes' session keys, which
+    # Streamlit only allows while those widgets do not yet exist on this run.
     with toolbar:
         hide_text = bool(st.session_state.get(hide_key, False))
         if st.button(
@@ -600,45 +598,15 @@ def render() -> None:
             st.session_state[hide_key] = not hide_text
             st.rerun()
 
-        if st.button(
-            "",
-            icon=":material/select_all:",
-            type="tertiary",
-            help="Seleccionar todas las imágenes mostradas",
-            key=f"btn_select_all_{run.run_id}",
-        ):
-            state.set_selection(run.run_id, samples, True)
-            st.rerun()
-
         with st.popover("", icon=":material/tune:", help="View options"):
             columns_per_row = st.select_slider(
                 "Columns", options=[2, 3, 4, 5, 6], value=4, key=f"gallery_cols_{run.run_id}"
             )
 
-        # Not a permanent button: it has nothing to do until an image is oversized.
-        if oversized and st.button(
-            f"Normalizar {len(oversized)}",
-            icon=":material/photo_size_select_large:",
-            help=f"Reducir a {state.MAX_TRAINING_SIDE}px el lado mayor de las {len(oversized)} "
-            "imágenes que lo superan",
-            key=f"btn_normalize_{run.run_id}",
-        ):
-            _render_normalize_dialog(run, samples)
-
-        # Icon-only to cut noise; the F2 handler finds it by key, so keep the key.
-        if st.button(
-            "",
-            icon=":material/find_replace:",
-            type="tertiary",
-            help="Captions (F2): reemplazar o añadir una palabra en los captions",
-            key=f"btn_rename_{run.run_id}",
-        ):
-            _render_caption_dialog(run, samples)
-
         if st.button(
             "Añadir",
             icon=":material/add_photo_alternate:",
-            type="primary",
+            type="secondary",
             help="Añadir imágenes a este dataset sin perder la curación (también puedes "
             "soltarlas en cualquier parte de esta pantalla)",
             key=f"btn_append_{run.run_id}",
@@ -656,6 +624,10 @@ def render() -> None:
     if dropped_files:
         _ingest_dropped_files(run, dropped_files)
 
+    if run.concept.samples:
+        _render_next_step(run, counts)
+        _render_action_bar(run, samples)
+
     # After the toolbar, not before it: a filter matching nothing is exactly when
     # adding images is most likely to be what the user wants.
     if not samples:
@@ -665,8 +637,6 @@ def render() -> None:
             st.caption(f"No images match '{chosen_filter}'.")
         return
 
-    _render_selection_bar(run, samples)
-
     thumbnail_size = state.thumbnail_size_for_columns(columns_per_row)
     for row_start in range(0, len(samples), columns_per_row):
         row = samples[row_start : row_start + columns_per_row]
@@ -675,63 +645,226 @@ def render() -> None:
                 _render_card(sample, run, thumbnail_size, hide_text)
 
 
-def _render_selection_bar(run: IngestionRun, visible: list[DatasetSample]) -> None:
-    """Sticky bar with the batch actions, shown only while something is selected.
+def _pending_filter_key(run_id: str) -> str:
+    return f"gallery_filter_pending_{run_id}"
 
-    Runs before the grid: every action here writes the checkboxes' session keys,
-    which Streamlit only allows while those widgets do not yet exist on this run.
+
+def _show_filter(run_id: str, name: str) -> None:
+    """Ask for `name` to be the active filter on the next run, then rerun."""
+    st.session_state[_pending_filter_key(run_id)] = name
+    st.rerun()
+
+
+def _render_next_step(run: IngestionRun, counts: dict[str, int]) -> None:
+    """The one thing most worth doing now, with its button.
+
+    Follows the dataset instead of staying where it was left: captions first, then size,
+    then the two that need a judgement. When none is left it points at the next page, so
+    finishing curation and moving on are the same screen.
+    """
+    step = flow.next_step(
+        no_caption=counts["No caption"],
+        oversized=counts["Oversized"],
+        duplicates=counts["Duplicates"],
+        invalid=counts["Invalid"],
+    )
+    trigger = run.concept.trigger_word
+    active = [s for s in run.concept.samples if not s.is_excluded]
+
+    with st.container(horizontal=True, vertical_alignment="center", key=f"nextstep_{run.run_id}"):
+        if step.key == flow.STEP_CAPTION:
+            st.markdown(f":material/edit_note: **{step.count}** imagen(es) sin caption.")
+            if st.button(
+                f"Recaption {step.count}", icon=":material/auto_awesome:", type="primary",
+                key=f"nextstep_go_{run.run_id}",
+                disabled=state.is_training_active(),
+                help="Abre el recaption sobre las imágenes sin caption.",
+            ):
+                targets = [s for s in active if quality.describes_nothing(s.caption, trigger)]
+                st.session_state[_pending_filter_key(run.run_id)] = "No caption"
+                recaption_panel.open_dialog(run, targets)
+        elif step.key == flow.STEP_NORMALIZE:
+            st.markdown(
+                f":material/photo_size_select_large: **{step.count}** imagen(es) por encima de "
+                f"{state.normalize_side(run)}px."
+            )
+            if st.button(
+                f"Normalizar {step.count}", icon=":material/photo_size_select_large:",
+                type="primary", key=f"nextstep_go_{run.run_id}",
+                help=f"Reduce el lado mayor a {state.normalize_side(run)}px, sin tocar los originales.",
+            ):
+                st.session_state[_pending_filter_key(run.run_id)] = "Oversized"
+                _render_normalize_dialog(run, active)
+        elif step.key == flow.STEP_DUPLICATES:
+            st.markdown(f":material/content_copy: **{step.count}** imagen(es) marcadas como duplicadas.")
+            if st.button("Ver duplicadas", icon=":material/visibility:", type="primary",
+                         key=f"nextstep_go_{run.run_id}"):
+                _show_filter(run.run_id, "Duplicates")
+            if st.button("Resolver en Quality", icon=":material/arrow_forward:", type="tertiary",
+                         key=f"nextstep_quality_{run.run_id}",
+                         help="Quality agrupa los duplicados y deja una imagen por grupo."):
+                st.switch_page(state.QUALITY_STEP)
+        elif step.key == flow.STEP_INVALID:
+            st.markdown(f":material/error: **{step.count}** imagen(es) con errores de validación.")
+            if st.button("Ver inválidas", icon=":material/visibility:", type="primary",
+                         key=f"nextstep_go_{run.run_id}"):
+                _show_filter(run.run_id, "Invalid")
+        else:
+            st.markdown(
+                f":material/check_circle: **{len(active)}** imágenes activas, todas con caption y "
+                "dentro del tamaño."
+            )
+            if st.button("Continuar a Quality", icon=":material/arrow_forward:", type="primary",
+                         key=f"nextstep_go_{run.run_id}"):
+                st.switch_page(state.QUALITY_STEP)
+
+
+_SCOPE_LABELS = {
+    flow.SCOPE_SELECTED: "Seleccionadas",
+    flow.SCOPE_SHOWN: "Mostradas",
+    flow.SCOPE_ALL: "Todas",
+}
+
+
+def _render_action_bar(run: IngestionRun, visible: list[DatasetSample]) -> None:
+    """Every batch verb, always drawn, over one scope.
+
+    Before, the verbs appeared only once something was selected (or, for Normalizar, only
+    when an image was oversized) and each dialog asked for its own scope, so the main
+    actions were invisible until a hidden condition held. Here they are always on screen;
+    one that has nothing to do is disabled and its tooltip says why. The scope —
+    selected, shown, or all — is chosen once, above them.
+
+    Runs before the grid: the selection buttons write the checkboxes' session keys, which
+    Streamlit only allows while those widgets do not yet exist on this run.
     """
     selected = state.selected_samples(run)
-    if not selected:
-        return
-
     selected_ids = {s.sample_id for s in selected}
-    to_restore = [s for s in selected if s.is_excluded]
-    to_exclude = [s for s in selected if not s.is_excluded]
 
-    with st.container(
-        key=f"selbar_{run.run_id}", horizontal=True, vertical_alignment="center"
-    ):
-        st.markdown(f"**{len(selected)}** seleccionada(s)")
+    # Follow the selection (first tick -> "Seleccionadas", last cleared -> "Mostradas")
+    # without overriding a scope the operator picked. Written before the radio exists.
+    scope_key = f"curate_scope_{run.run_id}"
+    count_key = f"curate_selected_count_{run.run_id}"
+    previous = st.session_state.get(count_key, 0)
+    st.session_state[scope_key] = flow.scope_after_selection_change(
+        st.session_state.get(scope_key, flow.default_scope(len(selected))),
+        previous, len(selected),
+    )
+    st.session_state[count_key] = len(selected)
 
-        if st.button("Todo", type="tertiary", icon=":material/select_all:",
-                     help="Seleccionar todas las imágenes mostradas",
-                     key=f"selbar_all_{run.run_id}"):
-            state.set_selection(run.run_id, visible, True)
+    groups = {
+        flow.SCOPE_SELECTED: selected,
+        flow.SCOPE_SHOWN: visible,
+        flow.SCOPE_ALL: run.concept.samples,
+    }
+
+    with st.container(key=f"actionbar_{run.run_id}"):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.markdown("**Aplicar a**")
+            scope = st.radio(
+                "Aplicar a",
+                list(groups),
+                horizontal=True,
+                label_visibility="collapsed",
+                format_func=lambda key: f"{_SCOPE_LABELS[key]} {len(groups[key])}",
+                key=scope_key,
+            )
+            if st.button("Todo", type="tertiary", icon=":material/select_all:",
+                         help="Seleccionar todas las imágenes mostradas",
+                         key=f"selbar_all_{run.run_id}"):
+                state.set_selection(run.run_id, visible, True)
+                st.rerun()
+            if st.button("Invertir", type="tertiary", icon=":material/flip:",
+                         help="Invertir la selección entre las imágenes mostradas",
+                         key=f"selbar_invert_{run.run_id}"):
+                state.set_selection(run.run_id, [s for s in visible if s.sample_id not in selected_ids], True)
+                state.set_selection(run.run_id, [s for s in visible if s.sample_id in selected_ids], False)
+                st.rerun()
+            if st.button("Limpiar", type="tertiary", icon=":material/close:",
+                         disabled=not selected, help="Quitar la selección",
+                         key=f"selbar_clear_{run.run_id}"):
+                state.set_selection(run.run_id, run.concept.samples, False)
+                st.rerun()
+
+        targets = flow.resolve_scope(
+            scope, selected=groups[flow.SCOPE_SELECTED],
+            shown=groups[flow.SCOPE_SHOWN], everything=groups[flow.SCOPE_ALL],
+        )
+        live = [s for s in targets if not s.is_excluded]
+        to_restore = [s for s in targets if s.is_excluded]
+        side = state.normalize_side(run)
+        oversized = state.normalization_candidates(live, side)
+        # The dialog is where the limit is changed, so it opens whenever any limit would change
+        # something: a run already at 1024 has nothing to do at 1024 but plenty at 1280.
+        normalizable = bool(oversized) or any(
+            state.normalization_candidates(live, other) for other in state.NORMALIZE_SIDES if other != side
+        )
+        with_history = state.samples_with_caption_history(targets)
+        none_in_scope = "No hay imágenes en este alcance."
+
+        def finish() -> None:
+            # A selection that was just acted on is done with; a scope of "shown" or
+            # "all" has no ticks to clear.
+            if scope == flow.SCOPE_SELECTED:
+                state.set_selection(run.run_id, selected, False)
             st.rerun()
 
-        if st.button("Invertir", type="tertiary", icon=":material/flip:",
-                     help="Invertir la selección entre las imágenes mostradas",
-                     key=f"selbar_invert_{run.run_id}"):
-            state.set_selection(run.run_id, [s for s in visible if s.sample_id not in selected_ids], True)
-            state.set_selection(run.run_id, [s for s in visible if s.sample_id in selected_ids], False)
-            st.rerun()
+        with st.container(horizontal=True, vertical_alignment="center"):
+            if st.button(
+                f"Excluir {len(live)}" if live else "Excluir", icon=":material/block:",
+                disabled=not live,
+                help="Dejar estas imágenes fuera del dataset" if live else none_in_scope,
+                key=f"selbar_exclude_{run.run_id}",
+            ):
+                state.set_excluded([s.sample_id for s in live], True)
+                finish()
 
-        if to_exclude and st.button(
-            f"Excluir {len(to_exclude)}", type="tertiary", icon=":material/block:",
-            help="Dejar las seleccionadas fuera del dataset",
-            key=f"selbar_exclude_{run.run_id}",
-        ):
-            state.set_excluded([s.sample_id for s in to_exclude], True)
-            state.set_selection(run.run_id, selected, False)
-            st.rerun()
+            if st.button(
+                f"Restaurar {len(to_restore)}" if to_restore else "Restaurar", icon=":material/undo:",
+                disabled=not to_restore,
+                help="Devolver estas imágenes al dataset" if to_restore else "Ninguna de estas imágenes está excluida.",
+                key=f"selbar_restore_{run.run_id}",
+            ):
+                state.set_excluded([s.sample_id for s in to_restore], False)
+                finish()
 
-        if to_restore and st.button(
-            f"Restaurar {len(to_restore)}", type="tertiary", icon=":material/undo:",
-            help="Devolver las seleccionadas al dataset",
-            key=f"selbar_restore_{run.run_id}",
-        ):
-            state.set_excluded([s.sample_id for s in to_restore], False)
-            state.set_selection(run.run_id, selected, False)
-            st.rerun()
+            recaption_panel.render_action(run, live)
 
-        if st.button("Limpiar", type="tertiary", icon=":material/close:",
-                     help="Quitar la selección",
-                     key=f"selbar_clear_{run.run_id}"):
-            state.set_selection(run.run_id, run.concept.samples, False)
-            st.rerun()
+            # The F2 handler finds this button by key, so keep the key.
+            if st.button(
+                "Editar texto", icon=":material/find_replace:", disabled=not targets,
+                help="Reemplazar o añadir una palabra en los captions (F2)" if targets else none_in_scope,
+                key=f"btn_rename_{run.run_id}",
+            ):
+                _render_caption_dialog(run, targets)
 
-        recaption_panel.render_action(run, selected)
+            if st.button(
+                f"Normalizar {len(oversized)}" if oversized else "Normalizar",
+                icon=":material/photo_size_select_large:", disabled=not normalizable,
+                help=(
+                    f"Llevar a {side}px el lado mayor de estas imágenes (otro límite se elige en el diálogo)"
+                    if oversized else
+                    f"Nada cambia a {side}px; elige otro límite en el diálogo"
+                    if normalizable else
+                    "Ninguna de estas imágenes cambia con ningún límite."
+                ),
+                key=f"btn_normalize_{run.run_id}",
+            ):
+                _render_normalize_dialog(run, live)
+
+            if st.button(
+                f"Deshacer caption {len(with_history)}" if with_history else "Deshacer caption",
+                icon=":material/history:", disabled=not with_history,
+                help=(
+                    "Devuelve el caption anterior a la última reescritura de IA. Pulsarlo otra "
+                    "vez la repone."
+                    if with_history else "Ninguna de estas imágenes tiene un caption reescrito."
+                ),
+                key=f"btn_undo_caption_{run.run_id}",
+            ):
+                changed = state.undo_last_caption_change(with_history)
+                st.session_state["append_message"] = f"{changed} caption(s) devuelto(s) a su versión anterior."
+                st.rerun()
 
 
 def _render_card(
@@ -755,7 +888,7 @@ def _render_card_body(
         st.checkbox(
             Path(sample.image_path).name,
             key=state.selection_key(run.run_id, sample.sample_id),
-            help="Select for batch recaptioning",
+            help="Seleccionar",
             label_visibility="collapsed",
         )
 

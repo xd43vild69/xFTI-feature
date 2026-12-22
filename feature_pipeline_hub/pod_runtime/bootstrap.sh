@@ -44,7 +44,9 @@ else
 fi
 
 if [[ "$REQ" == *.lock ]]; then
-    "${PIP[@]}" --require-hashes -r "$REQ"
+    # --no-deps: the lock already lists every dependency with its hash (torch excepted, which is the
+    # image's or XFTI_TORCH_SPEC's); without it pip could still resolve and fetch something unlisted.
+    "${PIP[@]}" --require-hashes --no-deps -r "$REQ"
 else
     "${PIP[@]}" -r "$REQ"
 fi

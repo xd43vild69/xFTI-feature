@@ -536,6 +536,23 @@ def restore_previous_caption(sample: DatasetSample) -> str | None:
     return previous
 
 
+def samples_with_caption_history(samples: list[DatasetSample]) -> list[DatasetSample]:
+    """Those of `samples` whose caption has been rewritten at least once, in one query."""
+    if not samples:
+        return []
+    with _db() as conn:
+        ids = repo.sample_ids_with_caption_history(conn, [s.sample_id for s in samples])
+    return [s for s in samples if s.sample_id in ids]
+
+
+def undo_last_caption_change(samples: list[DatasetSample]) -> int:
+    """Step each sample's caption back over its latest rewrite. Returns how many changed.
+
+    A restore is itself recorded, so pressing it again puts the rewrite back.
+    """
+    return sum(1 for s in samples if restore_previous_caption(s) is not None)
+
+
 def apply_recaption(sample: DatasetSample, caption: str, source: str = "recaption") -> None:
     """Store an AI caption in the database and alongside the image.
 
@@ -564,17 +581,44 @@ def set_excluded(sample_ids: list[str], excluded: bool) -> None:
 
 
 MAX_TRAINING_SIDE = image_service.MAX_TRAINING_SIDE
+NORMALIZE_SIDES = image_service.NORMALIZE_SIDES
 
 
-def oversized_samples(samples: list[DatasetSample]) -> list[DatasetSample]:
-    """Those of `samples` whose longest side is above the training resolution."""
-    return dataset_service.oversized_samples(samples)
+def normalize_side_key(run_id: str) -> str:
+    """Session key of the run's chosen normalization limit (the dialog's selector writes it)."""
+    return f"normalize_side_{run_id}"
+
+
+def normalize_side(run: IngestionRun) -> int:
+    """The longest side this run's images are normalized to: 1024 or 1280.
+
+    What the operator picked this session, else the limit the run was last normalized to, so a
+    run already at 1280 is not reported as oversized against 1024 after a restart.
+    """
+    chosen = st.session_state.get(normalize_side_key(run.run_id))
+    if chosen in NORMALIZE_SIDES:
+        return int(chosen)
+    return dataset_service.default_normalize_side(run.concept.samples)
+
+
+def oversized_samples(samples: list[DatasetSample], max_side: int = MAX_TRAINING_SIDE) -> list[DatasetSample]:
+    """Those of `samples` whose longest side is above `max_side`."""
+    return dataset_service.oversized_samples(samples, max_side)
+
+
+def normalization_candidates(samples: list[DatasetSample], max_side: int) -> list[DatasetSample]:
+    """What normalizing to `max_side` would change: oversized ones, and ones a tighter limit shrank."""
+    return dataset_service.normalization_candidates(samples, max_side)
+
+
+def recoverable_samples(samples: list[DatasetSample], max_side: int) -> list[DatasetSample]:
+    return dataset_service.recoverable_samples(samples, max_side)
 
 
 def normalize_samples(
-    run: IngestionRun, samples: list[DatasetSample]
+    run: IngestionRun, samples: list[DatasetSample], max_side: int = MAX_TRAINING_SIDE
 ) -> list[dataset_service.DerivationOutcome]:
-    """Downscale the oversized samples in `samples` to 1024px on their longest side.
+    """Bring `samples` to `max_side` px on their longest side (downscale, or refill from the original).
 
     The resized copies go to `data/raw/<run_id>/derived/` and the samples are
     repointed at them; the originals stay untouched wherever they came from. Each
@@ -582,7 +626,7 @@ def normalize_samples(
     """
     with _db() as conn:
         return dataset_service.normalize_samples(
-            conn, samples, run_derived_dir(run.run_id), MAX_TRAINING_SIDE
+            conn, samples, run_derived_dir(run.run_id), max_side
         )
 
 

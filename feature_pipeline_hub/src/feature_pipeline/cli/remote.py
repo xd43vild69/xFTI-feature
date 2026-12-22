@@ -201,6 +201,8 @@ def main(
     i.add_argument("config", type=Path, nargs="?", default=Path("remote.toml"))
     i.add_argument("--full", action="store_true", help="a real run (default is a smoke run that stops after the pre-cache)")
     i.add_argument("--advanced", action="store_true", help="ask for everything: name, mode, image, price, hours, variables")
+    i.add_argument("--model", choices=["ltx23", "krea2"], default="ltx23",
+                   help="which trainer the run uses (default ltx23); sets the [training] template and repos")
     i.add_argument("--dataset", help="folder with images and captions (remembered for next time)")
     i.add_argument("--output", help="folder for the LoRA (remembered for next time)")
     args = parser.parse_args(argv)
@@ -219,7 +221,8 @@ def main(
             return 2
         try:
             config = run_init(prompter or ConsolePrompter(), args.config, defaults_path=DEFAULTS_FILE,
-                              advanced=args.advanced, full=args.full, dataset=args.dataset, output=args.output)
+                              advanced=args.advanced, full=args.full, dataset=args.dataset, output=args.output,
+                              model=args.model)
         except (InitAborted, KeyboardInterrupt, EOFError) as e:
             print(f"stopped: {e}" if str(e) else "stopped", file=sys.stderr)
             return 1

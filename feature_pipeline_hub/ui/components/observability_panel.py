@@ -395,7 +395,7 @@ def _render_image_loss_actions(run, lineage, located, stuck: list[str]) -> None:
                  "contradicts. The old caption is kept and can be restored. Re-export and "
                  "re-cache before retraining." + (" GPU busy training." if busy else ""),
         ):
-            recaption_panel.run_batch(run, samples, mode=mode, revise=True)
+            recaption_panel.run_batch(run, samples, mode=mode, method="revise")
 
     with right:
         st.caption("Or leave the captions and train these images lighter.")

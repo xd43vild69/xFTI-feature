@@ -9,9 +9,14 @@ from __future__ import annotations
 import shlex
 from typing import Any
 
-from feature_pipeline.application.training_service import LTX23TrainingConfig
-from feature_pipeline.domain.remote_config import RemoteRunConfig
-from feature_pipeline.domain.worker_contracts import LTX23PrecacheSettings, LTX23TrainSettings
+from feature_pipeline.application.training_service import LTX23TrainingConfig, TrainingConfig
+from feature_pipeline.domain.remote_config import REPO_COUNT, RemoteRunConfig
+from feature_pipeline.domain.worker_contracts import (
+    LTX23PrecacheSettings,
+    LTX23TrainSettings,
+    PrecacheSettings,
+    TrainSettings,
+)
 from feature_pipeline.orchestrator.interfaces import NAME_PREFIX, PodSpec
 
 # Paths on the pod (the entrypoint owns the rest: /workspace/{model,cache,out,sealed}, /dev/shm).
@@ -51,29 +56,45 @@ def pod_spec(config: RemoteRunConfig, attempt: int) -> PodSpec:
 
 
 def build_job(config: RemoteRunConfig, dataset_digest: str, resume: dict[str, Any] | None = None) -> dict[str, Any]:
-    if len(config.huggingface.repos) != 2:
-        raise JobError("[huggingface] repos must list exactly two repos: the base model, then the NF4 weights")
-    base, nf4 = config.huggingface.repos
-    training = LTX23TrainingConfig.model_validate(config.training)
-
-    precache = LTX23PrecacheSettings(
-        model_id="", dataset_path="", cache_dir="",
-        target_area=training.target_area, frame_rate=training.frame_rate,
-    ).model_dump()
-    train = LTX23TrainSettings(
-        model_id="", dataset_path="", cache_dir="", output_dir="", project_name=config.run.name,
-        **training.model_dump(exclude={"checkpoint_name", "target_area"}),
-    ).model_dump()
+    model = config.run.model
+    repos = config.huggingface.repos
+    if len(repos) != REPO_COUNT[model]:
+        raise JobError("[huggingface] repos must list exactly two repos: the base model, then the NF4 weights"
+                       if model == "ltx23" else "[huggingface] repos must list exactly one repo for krea2")
+    precache: dict[str, Any]
+    train: dict[str, Any]
+    if model == "ltx23":
+        hf_repos = {"base": repos[0], "nf4": repos[1]}
+        ltx = LTX23TrainingConfig.model_validate(config.training)
+        precache = LTX23PrecacheSettings(
+            model_id="", dataset_path="", cache_dir="",
+            target_area=ltx.target_area, frame_rate=ltx.frame_rate,
+        ).model_dump()
+        train = LTX23TrainSettings(
+            model_id="", dataset_path="", cache_dir="", output_dir="", project_name=config.run.name,
+            **ltx.model_dump(exclude={"checkpoint_name", "target_area"}),
+        ).model_dump()
+    else:
+        hf_repos = {"model": repos[0]}
+        krea = TrainingConfig.model_validate(config.training)
+        precache = PrecacheSettings(
+            model_id="", dataset_path="", cache_dir="", target_area=krea.target_area,
+        ).model_dump()
+        train = TrainSettings(
+            model_id="", dataset_path="", cache_dir="", output_dir="", checkpoint_prefix=config.run.name,
+            **krea.model_dump(exclude={"checkpoint_name", "target_area"}),
+        ).model_dump()
     for settings in (precache, train):  # the pod fills in its own paths
         for key in _PATH_KEYS:
             settings.pop(key, None)
 
     return {
         "run_name": config.run.name,
+        "model": model,
         "recipient": config.crypto.age_recipient,
         "dataset_digest": dataset_digest,
         "max_runtime_hours": config.runpod.max_runtime_hours,
-        "hf_repos": {"base": base, "nf4": nf4},
+        "hf_repos": hf_repos,
         "precache": precache,
         "train": train,
         "stop_after": config.run.stop_after,
@@ -109,6 +130,31 @@ def bootstrap_command(config: RemoteRunConfig) -> str:
     }
     assignments = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items() if v)
     return f"{assignments} bash {REMOTE_CODE}/pod_runtime/bootstrap.sh"
+
+
+REMOTE_WORKDIR = "/workspace"
+REMOTE_SHM = "/dev/shm/xfti"
+# Everything a run leaves that is about the dataset. The model and the venv are public downloads and
+# stay, so a reused pod does not fetch 100 GB again; the code bundle carries no data.
+_RUN_LEFTOVERS = ("in", "out", "runs", "cache", "status.json")
+
+
+def cleanup_command(*, keep_sealed: bool, keep_outputs: bool = False) -> str:
+    """Remove what the run left on the pod once its result is safe on this machine.
+
+    The entrypoint already wipes the key, the decrypted dataset and the cache, and the readable
+    outputs once they are sealed; this is the second, independent pass, and the only one that
+    reaches the sealed files. It matters most on a pod the user created: nothing destroys it, and
+    /workspace on RunPod is the volume disk, which survives a Stop. `keep_sealed` leaves the sealed
+    files when one of them could not be downloaded: they are encrypted to the user's key, and they
+    may be the only copy. `keep_outputs` leaves `out/` when the pod could not seal it at all: then
+    it is the only copy, and unencrypted, which the run reports loudly.
+    """
+    leftovers = [n for n in _RUN_LEFTOVERS if not (keep_outputs and n == "out")]
+    targets = [f"{REMOTE_WORKDIR}/{name}" for name in leftovers] + [REMOTE_SHM, REMOTE_BUNDLE]
+    if not keep_sealed:
+        targets.append(REMOTE_SEALED_DIR)
+    return "rm -rf " + " ".join(shlex.quote(t) for t in targets)
 
 
 def entrypoint_command() -> str:

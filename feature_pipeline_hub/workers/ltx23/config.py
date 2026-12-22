@@ -18,17 +18,21 @@ DEFAULTS: dict[str, Any] = {
     "model_id": "./LTX23-NF4",
     "cache_dir": "./cached_data_ltx23",
     "output_dir": "./ltx23_lora_output",
-    "total_steps": 2400,
+    # Aggressive identity defaults: 3000 real updates at a constant 2e-4. The cosine at
+    # 1e-4 / accum 4 decayed before the face was learned (loss_avg 0.63 -> 0.59 in 1000
+    # updates). Rank and attention-only targets are unchanged: 11.06 GB peak at 768^2 is
+    # the only figure measured on 12 GB, and FF or a higher rank has not been.
+    "total_steps": 3000,
     "batch_size": 1,
-    "grad_accum_steps": 4,
-    "lr": 1e-4,
+    "grad_accum_steps": 1,
+    "lr": 2e-4,
     "min_lr_ratio": 0.05,
     "warmup_steps": 100,
     "lora_rank": 32,
     "lora_alpha": 32,
     "weight_decay": 0.001,
     "max_grad_norm": 1.0,
-    "save_every": 200,
+    "save_every": 250,
     "seed": 314159,
     "frame_rate": 24.0,
     "project_name": "",
@@ -65,7 +69,7 @@ DEFAULTS: dict[str, Any] = {
     "use_loss_weighting": False,
     "caption_dropout_prob": 0.05,
     "conditioning_mode": "t2v",  # t2v | i2v (single images skip i2v either way)
-    "lr_schedule": "cosine",  # constant_with_warmup | cosine
+    "lr_schedule": "constant_with_warmup",  # constant_with_warmup | cosine
     "cond_noise_prob": 0.15,
     "cond_noise_scale": 0.03,
     "use_ema": True,
@@ -77,7 +81,7 @@ CHOICES: dict[str, tuple[tuple[str, ...], str]] = {
     "preview_caption_mode": (("first", "random", "custom"), "first"),
     "timestep_sampling": (("shifted_logit_normal", "logit_normal", "uniform"), "shifted_logit_normal"),
     "conditioning_mode": (("t2v", "i2v"), "t2v"),
-    "lr_schedule": (("constant_with_warmup", "cosine"), "cosine"),
+    "lr_schedule": (("constant_with_warmup", "cosine"), "constant_with_warmup"),
 }
 
 Logger = Callable[[str], None]
