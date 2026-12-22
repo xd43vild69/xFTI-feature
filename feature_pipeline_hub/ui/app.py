@@ -13,7 +13,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import state
 import streamlit as st
-from components import context_bar
+from components import context_bar, vault_panel
+
+from feature_pipeline.infrastructure.vault import VaultState
 
 st.set_page_config(
     page_title="FTI Feature Pipeline Hub",
@@ -43,7 +45,14 @@ _LAYOUT_CSS = """
 """
 st.html(_LAYOUT_CSS)
 
+# A created vault that is locked (or still being set up) is the only page there is: the
+# images are not readable, so no step could work, and none may write beside the vault.
+if vault_panel.current_state() in (VaultState.LOCKED, VaultState.UNVERIFIED):
+    st.navigation([st.Page(state.VAULT_STEP, title="🔒 Bóveda", default=True)], position="top").run()
+    st.stop()
+
 context_bar.render()
+vault_panel.render_lock_button()
 
 st.navigation(
     [
@@ -53,6 +62,7 @@ st.navigation(
         st.Page(state.QUALITY_STEP, title="3 · Quality"),
         st.Page(state.TRAIN_STEP, title="4 · Train"),
         st.Page(state.SETTINGS_STEP, title="⚙️ Settings"),
+        st.Page(state.VAULT_STEP, title="🔐 Bóveda"),
     ],
     position="top",
 ).run()

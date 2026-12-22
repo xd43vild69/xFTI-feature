@@ -867,6 +867,7 @@ QUALITY_STEP = "steps/quality_step.py"
 EXPORT_STEP = "steps/export_step.py"
 TRAIN_STEP = "steps/train_step.py"
 SETTINGS_STEP = "steps/settings_step.py"
+VAULT_STEP = "steps/vault_step.py"
 
 
 def require_active_run() -> IngestionRun | None:

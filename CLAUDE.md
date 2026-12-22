@@ -177,6 +177,16 @@ Sharpness changes by construction — `compute_sharpness` reduces to 512px befor
 
 `make_square_thumbnail` applies `exif_transpose`, and that is not cosmetic: `render_original_image` hands the file to the browser, which honours the orientation tag. Without it the grid shows a phone photo on its side while the zoom view shows it upright, and an operator reaching for the rotate buttons would be correcting a discrepancy that only ever existed in the thumbnail. `compute_image_metrics` and `describe_original` still report stored orientation, so an EXIF-tagged image's landscape/portrait bucket in the statistics does not match what the grid draws.
 
+### The image vault (`infrastructure/vault.py`, page `🔐 Bóveda`)
+
+Optional encryption at rest for the images and everything that decodes back into them: `data/raw/`, `training_runtime/datasets/`, `cache/` and `cached_data_ltx23/` (VAE latents reconstruct the training images). LoRAs, the model and the DB stay out. It is a gocryptfs folder (`~/.xfti-cifrado`, mounted at `~/xfti-boveda`); xFTI only drives the binary and passes the password on stdin, never on argv or disk. Each data folder, once moved in, is a symlink into the mount, so every stored absolute path keeps working.
+
+- **Fail closed.** While unmounted the mount point is mode 0o500 (opened to 0o700 only for the mount, because fusermount needs write access), so with the vault locked a write through those symlinks fails with `PermissionError` instead of creating plaintext beside it. `ui/app.py` also shows nothing but the vault page while it is `LOCKED` or `UNVERIFIED`.
+- **No vault, no gate.** `status()` is `NONE` until `gocryptfs.conf` exists, and xFTI behaves as before.
+- **Creation is three checks**, because a mistyped password loses every image: the password twice; the master key shown once and pasted back from wherever it was saved; a real unlock with the password. Only then is `.xfti-vault` written inside it, and `move_into_vault` refuses a vault without that marker, so nothing is ever moved into one that might not open again. A vault that never received a file can be discarded from the UI; one that did, cannot.
+- **`move_into_vault`** copies, compares file count and bytes, and only then deletes the original. It is not a forensic wipe: on an unencrypted SSD the old blocks can linger.
+- Unlocking is machine-wide, not per browser session: anything running as the user can read the mount until it is locked. `lock()` refuses while a worker still has a file open (fusermount reports busy), rather than pulling it out from under a training run.
+
 ### Runs, concepts, and versions (SQLite: `feature_pipeline.db`)
 
 - A `concept` is a named dataset (concept_name + trigger_word). An `ingestion_run` is one import of that concept — re-scanning the same concept creates a **new** run rather than overwriting the old one, so runs stay independently selectable in the UI. `run_id`, not `concept_id`, is what the UI selects on.
@@ -201,6 +211,7 @@ Connections are **opened per operation, never cached**, because Streamlit reruns
 | `FTI_DATA_DIR` | Base dir for raw dataset uploads | `feature_pipeline_hub/data` |
 | `FTI_RUN_ID` | Set by the launcher (not the user) so a worker's telemetry events carry its own run id | — |
 | `FTI_NOTIFY_URL` | Opt-in: the training worker POSTs a plain-text outcome (ntfy-compatible, `Title` header) here when a train run finishes or fails — the only way to hear about it with the browser closed. Sends outcome, duration and run id, nothing about the dataset | unset (off) |
+| `FTI_VAULT_CIPHER_DIR` / `FTI_VAULT_MOUNT_DIR` | The image vault's ciphertext folder and its mount point | `~/.xfti-cifrado` / `~/xfti-boveda` |
 
 ### UI conventions worth knowing before touching `ui/`
 

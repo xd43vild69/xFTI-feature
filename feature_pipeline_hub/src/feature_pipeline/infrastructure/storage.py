@@ -13,11 +13,15 @@ from feature_pipeline.domain.naming import standardized_stem
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
 
+def data_dir() -> Path:
+    """Base data folder (uploads live under `raw/`), overridable via FTI_DATA_DIR."""
+    override = os.environ.get("FTI_DATA_DIR")
+    return Path(override) if override else Path(__file__).resolve().parents[3] / "data"
+
+
 def raw_data_dir() -> Path:
     """Folder where uploaded datasets are kept, overridable via FTI_DATA_DIR."""
-    override = os.environ.get("FTI_DATA_DIR")
-    base = Path(override) if override else Path(__file__).resolve().parents[3] / "data"
-    raw_dir = base / "raw"
+    raw_dir = data_dir() / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
     return raw_dir
 
