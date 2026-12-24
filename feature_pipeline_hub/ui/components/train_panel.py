@@ -314,9 +314,8 @@ _LTX23_PRESETS: dict[str, dict[str, object]] = {
     "2. Prueba identidad (768², 2000 actualizaciones)": {
         # Lightricks' t2v_lora.yaml trains 2000 optimizer steps at grad accumulation 1 on a
         # 768x512 bucket; our 512^2 cache left a face only a few latent cells wide (the VAE
-        # downsamples 32x). 768^2 first: 1024^2 has not been measured on 12 GB. Rank, LR,
-        # targets and NF4 base stay as before so that a change in likeness can be put down
-        # to resolution and update count.
+        # downsamples 32x). 768^2 first: 1024^2 has not been measured on 12 GB. Rank, LR
+        # and NF4 base stay as before.
         "target_area": 768 * 768,
         "total_steps": 2000,
         "grad_accum_steps": 1,
@@ -1238,12 +1237,6 @@ def _render_new_run_form(
                     value=config["max_text_tokens"], key=_field_key(run.run_id, "max_text_tokens", target_model),
                     on_change=_sync_fields_to_json, args=(run.run_id, target_model),
                     help="Límite máximo de tokens de texto codificados.",
-                )
-                st.checkbox(
-                    "LoRA only attention",
-                    value=config["lora_only_attn"], key=_field_key(run.run_id, "lora_only_attn", target_model),
-                    on_change=_sync_fields_to_json, args=(run.run_id, target_model),
-                    help="Aplica LoRA solo en capas de atención (excluye feedforward).",
                 )
                 st.checkbox(
                     "Cast frozen to BF16",

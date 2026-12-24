@@ -130,8 +130,8 @@ class LTX23TrainingConfig(BaseModel):
     checkpoint_name: str = ""
     # Resolution of the VAE pre-cache. Hub-side only: the trainer reads each latent's own
     # shape, so this goes to the pre-cache worker and never into the train settings.
-    # 768^2 is the largest area measured on 12 GB (11.06 GB peak); 512^2 left a face only a
-    # few latent cells wide. Mirrors workers/ltx23/config.py DEFAULTS: keep them in step.
+    # 768^2 is the largest area measured on 12 GB (11.06 GB peak, attention
+    # only: FF adds to it); 512^2 left a face only a few latent cells wide. Mirrors workers/ltx23/config.py DEFAULTS: keep them in step.
     target_area: int = Field(default=768 * 768, gt=0)
     total_steps: int = Field(default=3000, gt=0)
     lr: float = Field(default=2.0e-4, gt=0)
@@ -147,7 +147,9 @@ class LTX23TrainingConfig(BaseModel):
     max_grad_norm: float = Field(default=1.0, gt=0.0)
     frame_rate: float = 24.0
     max_text_tokens: int = 384
-    lora_only_attn: bool = True
+    # False = attention + FF, on every new run. True exists to continue an adapter trained on
+    # attention alone, whose shape no longer matches a model with FF adapters.
+    lora_only_attn: bool = False
     cast_frozen_bf16: bool = True
     use_audio_loss: bool = False
     low_vram_12gb: bool = True
@@ -1006,7 +1008,10 @@ def resume_training(
     )
 
     if target_model == "ltx23":
-        settings = LTX23TrainSettings(**{**config, "total_steps": total_steps}).model_dump()
+        # A row stored without the key trained attention only, the default until FF became one.
+        settings = LTX23TrainSettings(
+            **{"lora_only_attn": True, **config, "total_steps": total_steps}
+        ).model_dump()
     else:
         settings = TrainSettings(**{**config, "total_steps": total_steps}).model_dump()
     run_dir = training_runtime_dir() / "runs" / f"train-{uuid.uuid4()}"

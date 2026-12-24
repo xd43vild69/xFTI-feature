@@ -178,6 +178,7 @@ def test_ltx23_train_settings_validation():
         "lora_alpha": 32,
     }
     settings = LTX23TrainSettings(**valid)
+    assert settings.lora_only_attn is False
     assert settings.total_steps == 500
     assert settings.lora_rank == 32
     assert settings.lora_key_prefix == "diffusion_model."

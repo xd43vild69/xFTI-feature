@@ -18,6 +18,7 @@ def test_default_config_resolution(tmp_path: Path) -> None:
     assert cfg.lora_rank == DEFAULTS["lora_rank"]
     assert cfg.lr == DEFAULTS["lr"]
     assert cfg.total_steps == 3000
+    assert cfg.lora_only_attn is False
     assert cfg.grad_accum_steps == 1
     assert cfg.lr == 2e-4
     assert cfg.save_every == 250

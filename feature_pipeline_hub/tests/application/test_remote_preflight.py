@@ -269,3 +269,9 @@ def test_the_pods_environment_report_is_shown_with_its_gpu_and_problems(capsys):
     out = capsys.readouterr().out
     assert "gpu=NVIDIA GeForce RTX 5090" in out and "capability=120" in out and "bnb_nf4=ok" in out
     assert "[warn] something to know" in out and "NOTSHOWN" not in out  # only the listed keys
+
+
+def test_a_new_ltx_run_must_train_the_ff_layers(tmp_path):
+    base = "low_vram_12gb = false\nactivation_offload = false\ntotal_steps = 50"
+    cfg = load_config(_write(tmp_path, f"{base}\nlora_only_attn = true"))
+    assert "training.ff" in _ids(run_preflight(cfg, offline=True, env=ENV), "fail")

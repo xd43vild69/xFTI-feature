@@ -17,7 +17,7 @@ from ltx23.config import LTX23TrainConfig
 Logger = Callable[[str], None]
 
 
-def discover_lora_targets(transformer: torch.nn.Module, only_attn: bool = True) -> list[str]:
+def discover_lora_targets(transformer: torch.nn.Module, only_attn: bool = False) -> list[str]:
     """Find Linear4bit target layers in transformer_blocks, excluding audio and normalization modules."""
     targets: list[str] = []
 
@@ -70,12 +70,21 @@ def discover_lora_targets(transformer: torch.nn.Module, only_attn: bool = True) 
     if not targets:
         raise RuntimeError("No se encontraron módulos Linear4bit visuales para LoRA.")
 
+    # Only Linear4bit layers are eligible, so a base whose FF was left unquantized would train
+    # attention alone without a word.
+    if not only_attn and not any("ff" in name.split(".") for name in targets):
+        raise RuntimeError(
+            "lora_only_attn=false pide entrenar FF, pero el modelo no tiene capas FF de video en Linear4bit."
+        )
+
     return targets
 
 
 def inject_lora(transformer: torch.nn.Module, cfg: LTX23TrainConfig) -> torch.nn.Module:
     """Inject PEFT LoRA adapters into visual Linear4bit layers."""
     targets = discover_lora_targets(transformer, only_attn=cfg.lora_only_attn)
+    ff_count = sum("ff" in name.split(".") for name in targets)
+    print(f"Capas LoRA: {len(targets) - ff_count} de atención + {ff_count} FF")
 
     dora_val = getattr(cfg, "use_dora", False)
     try:

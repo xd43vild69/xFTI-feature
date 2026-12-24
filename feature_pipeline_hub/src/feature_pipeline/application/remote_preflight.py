@@ -85,6 +85,9 @@ def check_training(config: RemoteRunConfig) -> list[Check]:
                             f"{', '.join(flags)} is on; those are for the local 12 GB card",
                             "set them to false in [training] (the remote GPU has 32 GB), "
                             "or set safety.allow_low_vram_flags = true on purpose"))
+    if isinstance(training, LTX23TrainingConfig) and training.lora_only_attn and not config.run.resume_from:
+        out.append(fail("training.ff", "config", "lora_only_attn is true, so the FF layers would not be trained",
+                        "remove it or set it to false; true is only for continuing an attention-only LoRA"))
     if config.run.mode == "smoke" and training.total_steps > SMOKE_MAX_STEPS:
         out.append(fail("training.smoke_steps", "config",
                         f"mode is 'smoke' but total_steps is {training.total_steps}",
@@ -112,7 +115,8 @@ def check_resume(config: RemoteRunConfig) -> list[Check]:
                      "a run that stops after the pre-cache never trains")]
     try:
         step = int((root / "current_step.txt").read_text(encoding="utf-8").strip())
-        saved_rank = int(json.loads((root / "resume_checkpoint/adapter_config.json").read_text(encoding="utf-8"))["r"])
+        adapter = json.loads((root / "resume_checkpoint/adapter_config.json").read_text(encoding="utf-8"))
+        saved_rank = int(adapter["r"])
         training = training_config(config)
     except (ValueError, KeyError, TypeError, ValidationError) as e:
         return [fail("resume.read", "config", f"the resume state cannot be read ({type(e).__name__})")]
@@ -125,6 +129,15 @@ def check_resume(config: RemoteRunConfig) -> list[Check]:
         out.append(fail("resume.rank", "config",
                         f"the saved adapter has rank {saved_rank} but [training] lora_rank is {training.lora_rank}",
                         "use the same rank: the trainer would silently start from step 0 instead"))
+    targets = adapter.get("target_modules")
+    if isinstance(training, LTX23TrainingConfig) and isinstance(targets, list) and targets:
+        # PEFT stores the shortest unambiguous suffixes, e.g. "attn1.to_q", "ff.net.2".
+        saved_only_attn = all(any(part.startswith("attn") for part in str(t).split(".")) for t in targets)
+        if saved_only_attn != training.lora_only_attn:
+            out.append(fail("resume.targets", "config",
+                            f"the saved adapter was trained on {'attention only' if saved_only_attn else 'attention + FF'} "
+                            "but [training] lora_only_attn says otherwise",
+                            f"set lora_only_attn = {str(saved_only_attn).lower()} to continue it"))
     if not out:
         out.append(ok("resume.state", "config", f"resumes from step {step} to {training.total_steps}"))
         out.append(warn("resume.schedule", "config",

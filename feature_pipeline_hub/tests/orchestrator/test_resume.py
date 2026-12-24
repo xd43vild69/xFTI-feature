@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from feature_pipeline.application.remote_preflight import check_resume
 from feature_pipeline.infrastructure.remote_output import resume_state_files
 from feature_pipeline.orchestrator.run import execute_run
@@ -124,3 +126,19 @@ def test_resume_fails_on_a_rank_the_trainer_would_silently_discard(tmp_path):
 def test_resume_fails_on_an_incomplete_state(tmp_path):
     ids = [c.id for c in _check(tmp_path, _state_dir(tmp_path, skip=("optimizer.pt",)), total_steps=100)]
     assert ids == ["resume.files"]
+
+
+ATTN = ["attn1.to_q", "attn2.to_out.0"]
+
+
+@pytest.mark.parametrize(("targets", "only_attn", "accepted"), [
+    (ATTN, False, False),
+    (ATTN, True, True),
+    ([*ATTN, "ff.net.0.proj", "ff.net.2"], False, True),
+    ([*ATTN, "ff.net.0.proj", "ff.net.2"], True, False),
+])
+def test_a_resume_must_train_the_layers_the_saved_adapter_has(tmp_path, targets, only_attn, accepted):
+    state = _state_dir(tmp_path)
+    (state / "resume_checkpoint/adapter_config.json").write_text(json.dumps({"r": 32, "target_modules": targets}))
+    checks = _check(tmp_path, state, total_steps=100, lora_only_attn=only_attn)
+    assert ("resume.targets" in {c.id for c in checks if c.status == "fail"}) is not accepted

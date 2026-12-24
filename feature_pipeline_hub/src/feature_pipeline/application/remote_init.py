@@ -39,15 +39,19 @@ FULL_STEPS = 2500
 
 # The [training] section `init` writes for the 5090 (32 GB). Unlike the 12 GB local defaults it
 # trains attention + FF at rank 64, at 1024^2 (target_area also sets the pre-cache, so a smoke
-# run builds the cache a full run would use), with checkpointing and offload off: on 32 GB they
-# only cost speed. Loss weighting stays off: on top of 2e-4, rank 64 and FF it is the likeliest
-# thing to burn a run, and it makes the loss incomparable with earlier runs. Change it here.
+# run builds the cache a full run would use). LR 1e-4 is what Lightricks' trainer configs use;
+# 2e-4 was above every published character recipe found, on top of twice their rank.
+# Gradient checkpointing must stay on: counting the tensors autograd keeps for one real block
+# (1024 tokens, rank 64, attention + FF, on CPU) gives ~0.62 GB, ~30 GB over the 48 blocks, before
+# the base model. With it on the estimate is ~15 GB; not yet measured on a pod. Offload stays off:
+# on 32 GB it only costs speed. Loss weighting stays off: it makes the loss incomparable with
+# earlier runs. Change it here.
 REMOTE_TRAINING: dict[str, object] = {
     "target_area": 1024 * 1024,
     "lora_only_attn": False,
     "lora_rank": 64,
     "lora_alpha": 64,
-    "lr": 2e-4,
+    "lr": 1e-4,
     "lr_schedule": "constant_with_warmup",
     "warmup_steps": 100,
     "grad_accum_steps": 1,
@@ -57,7 +61,7 @@ REMOTE_TRAINING: dict[str, object] = {
     "weight_decay": 0.0,
     "low_vram_12gb": False,
     "activation_offload": False,
-    "gradient_checkpointing": False,
+    "gradient_checkpointing": True,
 }
 
 # The same for Krea 2 (TrainingConfig). 1280^2 is the largest area the pre-cache produces

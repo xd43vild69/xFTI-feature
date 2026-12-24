@@ -120,7 +120,7 @@ class LTX23TrainSettings(_StrictSettings):
     max_grad_norm: float = Field(default=1.0, gt=0.0)
     frame_rate: float = 24.0
     max_text_tokens: int = 384
-    lora_only_attn: bool = True
+    lora_only_attn: bool = False
     cast_frozen_bf16: bool = True
     use_audio_loss: bool = False
     low_vram_12gb: bool = True

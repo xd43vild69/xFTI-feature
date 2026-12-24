@@ -248,3 +248,9 @@ def test_the_check_at_the_end_of_init_finds_tokens_kept_with_secrets_set(tmp_pat
     code = main(["init", str(tmp_path / "r.toml")], prompter=Script([]), environ={}, secrets_path=secrets)
     out = capsys.readouterr().out
     assert code == 0 and "env.HF_TOKEN: HF_TOKEN is set" in out and "[FAIL] env." not in out
+
+
+def test_the_ltx_template_keeps_gradient_checkpointing_on():
+    # Without it 1024^2 at rank 64 with FF needs ~30 GB of activations alone: over 32 GB with the base.
+    assert REMOTE_TRAINING["gradient_checkpointing"] is True
+    assert REMOTE_TRAINING["lora_only_attn"] is False

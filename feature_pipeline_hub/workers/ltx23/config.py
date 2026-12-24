@@ -20,8 +20,8 @@ DEFAULTS: dict[str, Any] = {
     "output_dir": "./ltx23_lora_output",
     # Aggressive identity defaults: 3000 real updates at a constant 2e-4. The cosine at
     # 1e-4 / accum 4 decayed before the face was learned (loss_avg 0.63 -> 0.59 in 1000
-    # updates). Rank and attention-only targets are unchanged: 11.06 GB peak at 768^2 is
-    # the only figure measured on 12 GB, and FF or a higher rank has not been.
+    # updates). Rank stays at 32: 11.06 GB peak at 768^2 is the only figure measured on
+    # 12 GB, and it was taken on attention alone. The FF layers trained since add to it.
     "total_steps": 3000,
     "batch_size": 1,
     "grad_accum_steps": 1,
@@ -38,7 +38,7 @@ DEFAULTS: dict[str, Any] = {
     "project_name": "",
     "trigger_word": "",
     "max_text_tokens": 384,
-    "lora_only_attn": True,
+    "lora_only_attn": False,  # attention + FF; True only to continue an older attention-only LoRA
     "cast_frozen_bf16": True,
     "use_audio_loss": False,
     "preview_every": 0,

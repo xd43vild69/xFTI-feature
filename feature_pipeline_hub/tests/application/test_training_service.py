@@ -1368,6 +1368,7 @@ def test_blueprint_merge_validates_against_the_active_models_config():
     # against the Krea 2 class used to reject an untouched config.
     ltx_defaults = training_service.LTX23TrainingConfig().model_dump()
     assert ltx_defaults["timestep_sampling"] == "shifted_logit_normal"
+    assert ltx_defaults["lora_only_attn"] is False
 
     merged, extra = training_service.merge_training_config_overrides(
         ltx_defaults, {"lr": 5e-5}, "ltx23"
